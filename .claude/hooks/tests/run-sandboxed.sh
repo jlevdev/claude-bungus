@@ -1,13 +1,11 @@
 #!/bin/bash
 # Runs bypass-test.sh inside an isolated, network-less Docker container.
 #
-# Why: every hook here only inspects the JSON it's handed except one --
-# require-tests-before-review.sh, which does `eval "$TEST_CMD"` for real.
-# The test suite shims a fake `npm` onto PATH so that eval never reaches a
-# real toolchain (see tests/bypass-test.sh), but running the whole suite
-# with --network none and a read-only repo mount means even a wrong test
-# case, or a future hook that isn't as careful, can't reach the network or
-# write outside the container. This is the same script both local runs and
+# Why: the hooks only inspect the JSON they're handed (scan-commit-diff.sh
+# also reads a fixture git repo), but running the whole suite with
+# --network none and a read-only repo mount means even a wrong test case,
+# or a future hook that isn't as careful, can't reach the network or write
+# outside the container. This is the same script both local runs and
 # the hook-tests CI workflow use, so there's one code path to trust.
 #
 # Usage: .claude/hooks/tests/run-sandboxed.sh

@@ -16,10 +16,10 @@ description: Create a new branch following project naming conventions
 | Release | `release/<version>` | `release/1.2.0` |
 | Hotfix | `hotfix/<issue-number>-<slug>` | `hotfix/19-null-pointer` |
 
-**Slug rules:** lowercase, hyphens only, max ~30 characters after the prefix. The `feat/` vs `fix/` choice comes from the ticket issue's `type:` label (`type:feature` → `feat/`, anything else → `fix/`). A `type:question` issue is never branchable — questions aren't board items and aren't implemented; if asked to branch one, say so and stop rather than producing a nonsensical `fix/<N>-<slug>`.
+**Slug rules:** lowercase, hyphens only, max ~30 characters after the prefix. The `feat/` vs `fix/` choice comes from what the ticket asks for: new behaviour → `feat/`, a bug → `fix/`. If it's unclear from the issue, ask.
 
 ## Steps
-1. Identify the branch type from context (ticket issue number + its `type:` label, or user description).
+1. Identify the branch type from context (ticket issue number and what it asks for, or user description).
 2. Generate the slug from the ticket title or user description — keep it concise.
 3. Check the existing branches listed above for a name collision.
 4. Create and switch: `git checkout -b <branch-name>`

@@ -1,6 +1,6 @@
 {
   "name": "claude-bungus",
-  "description": "Shared skills, commands, agents, and hooks for projects started from the claude-bungus template.",
+  "description": "Shared skills, commands, agents, and hooks for Claude Code projects.",
   "owner": {
     "name": "James LeVasseur"
   },
@@ -8,7 +8,7 @@
     {
       "name": "bg",
       "source": ".",
-      "description": "Ticket-based PRD workflow: TDD implementation, research, PR review/watch, and reviewer subagents for greenfield projects started from the claude-bungus template."
+      "description": "Matt Pocock's engineering skills (grill → spec → tickets → TDD → review) on plain GitHub issues, plus security hooks, PR review/watch, and reviewer subagents."
     }
   ]
 }
