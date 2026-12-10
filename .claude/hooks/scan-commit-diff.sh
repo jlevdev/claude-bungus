@@ -67,11 +67,35 @@ fi
 BASE_DIR=$(echo "$INPUT" | jq -r '.cwd // empty')
 BASE_DIR="${BASE_DIR:-$CLAUDE_PROJECT_DIR}"
 PRE_COMMIT=$(echo "$INPUT" | jq -r '.tool_input.command // "" | (capture("^(?<pre>[\\s\\S]*?)\\bgit\\s+commit\\b") // {pre: ""}) | .pre')
-LEADING_CD=$(printf '%s' "$PRE_COMMIT" | jq -Rrs '(capture("^\\s*cd\\s+(\"(?<a>[^\"]*)\"|'"'"'(?<b>[^'"'"']*)'"'"'|(?<c>[^\\s;&|\"'"'"'$`]+))\\s*&&\\s*$") // {}) | .a // .b // .c // empty')
+LEADING_CD=$(printf '%s' "$PRE_COMMIT" | jq -Rrs '(capture("^\\s*cd\\s+(\"(?<a>[^\"]*)\"|'"'"'(?<b>[^'"'"']*)'"'"'|(?<c>[^\\s;&|\"'"'"']+))\\s*&&\\s*$") // {}) | .a // .b // .c // empty')
+_block_unfollowable_cd() {
+  echo "Blocked: can't verify this commit is safe -- the 'cd $LEADING_CD' before the commit $1, so the shell could land somewhere other than the directory this hook would scan. Run the cd as its own command first, then commit." >&2
+  exit 2
+}
 if [[ -n "$LEADING_CD" ]]; then
+  # The hook reads the target as literal text; the shell expands it. Any
+  # character the shell would reinterpret (variables, command substitution,
+  # escapes, globs, history, ~user, redirections) could make the two
+  # disagree -- e.g. a clean repo containing a directory literally named
+  # '$X' while $X points at a dirty one. An allowlist, not a denylist: only
+  # characters with no meaning to the shell are followed; anything else
+  # fails closed. A leading ~ or ~/ is the one expansion handled below.
+  # Spaces can only arrive from a quoted target (the unquoted capture
+  # excludes whitespace), where they're literal.
+  CD_REST="$LEADING_CD"
+  case "$CD_REST" in
+    "~" | "~/"*) CD_REST="${CD_REST#\~}" ;;
+  esac
+  if [[ ! "$CD_REST" =~ ^[A-Za-z0-9._/+@:,=\ -]*$ ]]; then
+    _block_unfollowable_cd "contains characters the shell may reinterpret"
+  fi
   case "$LEADING_CD" in
     "~") LEADING_CD="$HOME" ;;
     "~/"*) LEADING_CD="$HOME/${LEADING_CD#\~/}" ;;
+    /* | ./* | ../* | . | ..) ;;
+    # A bare relative name (`cd repo`) is resolved through $CDPATH, which
+    # lives in the session's shell, not in this hook's environment.
+    *) _block_unfollowable_cd "is a bare relative path, which \$CDPATH can redirect (use ./$LEADING_CD or an absolute path)" ;;
   esac
   [[ "$LEADING_CD" == /* ]] || LEADING_CD="$BASE_DIR/$LEADING_CD"
   BASE_DIR="$LEADING_CD"
@@ -86,8 +110,9 @@ if ! cd "$BASE_DIR" 2>/dev/null; then
 fi
 # Diff paths are repo-root-relative; the per-file `git diff -- "$file"`
 # below needs to run from the root to resolve them, not from a subdir.
-if REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null); then
-  cd "$REPO_ROOT" || exit 2
+if ! REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || ! cd "$REPO_ROOT" 2>/dev/null; then
+  echo "Blocked: can't verify this commit is safe -- '$BASE_DIR' isn't inside a git repository this hook can scan. Refusing to allow an unscanned commit; resolve the error and retry." >&2
+  exit 2
 fi
 
 if [[ ! -f "$PATTERNS_FILE" ]]; then

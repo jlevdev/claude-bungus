@@ -383,7 +383,27 @@ scd_cwd_case "cwd inside the repo, dangerous diff: blocked" block "$SCD_DIRTY" "
 scd_cwd_case "cwd in a repo subdirectory, dangerous diff: blocked" block "$SCD_DIRTY" "$SCD_REPO/sub" 'git commit -m test'
 scd_cwd_case "leading absolute cd into the repo, clean diff: allowed" allow "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_REPO && git commit -m test"
 scd_cwd_case "leading absolute cd into the repo, dangerous diff: blocked" block "$SCD_DIRTY" "$SCD_OUTSIDE" "cd $SCD_REPO && git commit -m test"
-scd_cwd_case "leading relative cd into the repo, dangerous diff: blocked" block "$SCD_DIRTY" "$SCD_PARENT" 'cd repo && git commit -m test'
+scd_cwd_case "leading ./ relative cd into the repo, clean diff: allowed" allow "$SCD_CLEAN" "$SCD_PARENT" 'cd ./repo && git commit -m test'
+scd_cwd_case "leading ./ relative cd into the repo, dangerous diff: blocked" block "$SCD_DIRTY" "$SCD_PARENT" 'cd ./repo && git commit -m test'
+scd_cwd_case "bare relative cd (CDPATH can redirect it) fails closed" block "$SCD_CLEAN" "$SCD_PARENT" 'cd repo && git commit -m test'
+# Shell-expansion mismatch [found via security-guidance review, 2026-12-10]:
+# a directory literally named '$X' inside a clean repo, while $X points at a
+# dirty one, would make the hook scan the clean repo. Expansion is refused.
+mkdir -p "$SCD_REPO/\$X"
+scd_cwd_case "double-quoted cd target with a variable fails closed" block "$SCD_CLEAN" "$SCD_REPO" 'cd "$X" && git commit -m test'
+scd_cwd_case "unquoted cd target with a variable fails closed" block "$SCD_CLEAN" "$SCD_REPO" 'cd $X && git commit -m test'
+scd_cwd_case "cd target with command substitution fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "cd \"\$(echo $SCD_REPO)\" && git commit -m test"
+scd_cwd_case "cd target with a glob fails closed" block "$SCD_CLEAN" "$SCD_PARENT" 'cd ./re* && git commit -m test'
+scd_cwd_case "cd target with a backslash escape fails closed" block "$SCD_CLEAN" "$SCD_PARENT" 'cd ./re\po && git commit -m test'
+scd_cwd_case "cd to ~user fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" 'cd ~root && git commit -m test'
+# Allowlist, not denylist [follow-up security-guidance review, 2026-12-10]:
+# metacharacters the first denylist missed must fail closed too.
+scd_cwd_case "cd target with a redirection fails closed" block "$SCD_CLEAN" "$SCD_PARENT" 'cd ./repo>/dev/null && git commit -m test'
+scd_cwd_case "cd target with parentheses fails closed" block "$SCD_CLEAN" "$SCD_PARENT" 'cd ./re(po) && git commit -m test'
+scd_cwd_case "cd target with a hash fails closed" block "$SCD_CLEAN" "$SCD_PARENT" 'cd ./repo#x && git commit -m test'
+mkdir -p "$SCD_PARENT/my repo"
+git -C "$SCD_PARENT/my repo" init -q
+scd_cwd_case "quoted cd target with a space is followed (clean repo allowed)" allow "$SCD_CLEAN" "$SCD_OUTSIDE" "cd \"$SCD_PARENT/my repo\" && git commit -m test"
 scd_cwd_case "leading quoted cd into the repo, clean diff: allowed" allow "$SCD_CLEAN" "$SCD_OUTSIDE" "cd \"$SCD_REPO\" && git commit -m test"
 scd_cwd_case "a second cd before the commit fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_OUTSIDE && cd $SCD_REPO && git commit -m test"
 scd_cwd_case "cd after a semicolon fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "true; cd $SCD_REPO; git commit -m test"
