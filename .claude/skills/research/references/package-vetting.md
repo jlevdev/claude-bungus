@@ -14,7 +14,7 @@ Complete this checklist for every installable package before recommending it. Do
 - [ ] Open issues vs. closed issues ratio: reasonable responsiveness
 
 ## Security
-- [ ] No known critical or high CVEs — check via an advisory database before installing anything: [snyk.io/advisor](https://snyk.io/advisor), the [GitHub Advisory Database](https://github.com/advisories), or the registry's own vulnerability listing. Research mode doesn't install packages (see the parent skill's "What research mode is not"); a check that requires `npm audit`/`pip-audit`/`cargo audit` output only applies once the package is actually installed during `implement`, not here.
+- [ ] No known critical or high CVEs — check via an advisory database before installing anything: [snyk.io/advisor](https://snyk.io/advisor), the [GitHub Advisory Database](https://github.com/advisories), or the registry's own vulnerability listing. Research never installs packages; a check that requires `npm audit`/`pip-audit`/`cargo audit` output only applies once the package is actually installed during `implement`, not here.
 - [ ] No recent reports of malicious versions (search `<package name> malware` or `<package name> compromised`)
 - [ ] License is compatible with this project's license
 
