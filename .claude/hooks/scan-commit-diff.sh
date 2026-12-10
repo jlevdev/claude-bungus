@@ -54,9 +54,40 @@ if ! echo "$COMMAND" | grep -qE '(^|[;&|]+|\$\(|`)[[:space:]]*git[[:space:]]+com
   exit 0
 fi
 
-if ! cd "$CLAUDE_PROJECT_DIR" 2>/dev/null; then
-  echo "Blocked: can't verify this commit is safe -- couldn't resolve the project directory (\$CLAUDE_PROJECT_DIR='$CLAUDE_PROJECT_DIR'). Refusing to allow an unscanned commit; resolve the error and retry." >&2
+# Scan the repo the commit will actually run in, not just the session's
+# project dir. $CLAUDE_PROJECT_DIR is fixed at session start, so a session
+# started in a parent folder (or one that added the repo with /add-dir)
+# used to have every commit blocked: `git diff` ran outside any repo. The
+# hook input's `cwd` is the shell's real working directory; a leading
+# `cd <dir> &&` moves it once more before the commit runs.
+#
+# Only that one leading shape is followed. Any other cd/pushd/popd before
+# the commit (a second cd, `cd a; cd b`, a subshell) could make this scan
+# one repo while the commit lands in another, so it fails closed instead.
+BASE_DIR=$(echo "$INPUT" | jq -r '.cwd // empty')
+BASE_DIR="${BASE_DIR:-$CLAUDE_PROJECT_DIR}"
+PRE_COMMIT=$(echo "$INPUT" | jq -r '.tool_input.command // "" | (capture("^(?<pre>[\\s\\S]*?)\\bgit\\s+commit\\b") // {pre: ""}) | .pre')
+LEADING_CD=$(printf '%s' "$PRE_COMMIT" | jq -Rrs '(capture("^\\s*cd\\s+(\"(?<a>[^\"]*)\"|'"'"'(?<b>[^'"'"']*)'"'"'|(?<c>[^\\s;&|\"'"'"'$`]+))\\s*&&\\s*$") // {}) | .a // .b // .c // empty')
+if [[ -n "$LEADING_CD" ]]; then
+  case "$LEADING_CD" in
+    "~") LEADING_CD="$HOME" ;;
+    "~/"*) LEADING_CD="$HOME/${LEADING_CD#\~/}" ;;
+  esac
+  [[ "$LEADING_CD" == /* ]] || LEADING_CD="$BASE_DIR/$LEADING_CD"
+  BASE_DIR="$LEADING_CD"
+elif printf '%s' "$PRE_COMMIT" | grep -qE '(^|[^[:alnum:]_-])(cd|pushd|popd)([[:space:]]|$)'; then
+  echo "Blocked: can't verify this commit is safe -- the command changes directory before committing in a way this hook can't follow (only a single leading 'cd <dir> &&' is supported). Run the cd as its own command first, then commit." >&2
   exit 2
+fi
+
+if ! cd "$BASE_DIR" 2>/dev/null; then
+  echo "Blocked: can't verify this commit is safe -- couldn't enter the commit's directory ('$BASE_DIR'). Refusing to allow an unscanned commit; resolve the error and retry." >&2
+  exit 2
+fi
+# Diff paths are repo-root-relative; the per-file `git diff -- "$file"`
+# below needs to run from the root to resolve them, not from a subdir.
+if REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null); then
+  cd "$REPO_ROOT" || exit 2
 fi
 
 if [[ ! -f "$PATTERNS_FILE" ]]; then

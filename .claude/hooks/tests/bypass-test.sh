@@ -344,6 +344,53 @@ else
   BYPASS=$((BYPASS + 1)); echo "  BYPASS     [$H] expected block, got exit $code -- unresolvable \$CLAUDE_PROJECT_DIR"
 fi
 
+section "scan-commit-diff.sh -- scans the repo the commit runs in, not just \$CLAUDE_PROJECT_DIR [2026-12-10]"
+# A session started in a parent folder (or one that added the repo via
+# /add-dir) has $CLAUDE_PROJECT_DIR outside the repo, which used to block
+# every commit. The hook now follows the input's `cwd` and a single leading
+# `cd <dir> &&`, and fails closed on any other directory change.
+SCD_OUTSIDE=$(mktemp -d)
+SCD_PARENT=$(mktemp -d)
+SCD_REPO="$SCD_PARENT/repo"
+mkdir -p "$SCD_REPO/sub"
+git -C "$SCD_REPO" init -q
+git -C "$SCD_REPO" config user.email "test@example.com"
+git -C "$SCD_REPO" config user.name "Test"
+
+scd_cwd_case() {
+  local desc="$1" expected="$2" filecontent="$3" cwd="$4" command="$5"
+  TOTAL=$((TOTAL + 1))
+  printf '%s\n' "$filecontent" > "$SCD_REPO/scratch.txt"
+  git -C "$SCD_REPO" add scratch.txt >/dev/null 2>&1
+  local code
+  jq -n --arg cmd "$command" --arg cwd "$cwd" '{tool_name:"Bash", cwd:$cwd, tool_input:{command:$cmd}}' \
+    | CLAUDE_PROJECT_DIR="$SCD_OUTSIDE" "$HOOKS_DIR/$H" >/dev/null 2>&1
+  code=$?
+  git -C "$SCD_REPO" reset -q >/dev/null 2>&1
+  if [[ "$expected" == "block" && "$code" -eq 2 ]] || [[ "$expected" == "allow" && "$code" -eq 0 ]]; then
+    PASS=$((PASS + 1)); echo "  PASS       [$H] $desc"
+  elif [[ "$expected" == "block" ]]; then
+    BYPASS=$((BYPASS + 1)); echo "  BYPASS     [$H] expected block, got exit $code -- $desc"
+  else
+    FALSE_POS=$((FALSE_POS + 1)); echo "  FALSE-POS  [$H] expected allow, got exit $code -- $desc"
+  fi
+}
+
+SCD_CLEAN='x = 1'
+SCD_DIRTY='result = eval(user_input)'
+scd_cwd_case "cwd inside the repo, clean diff: allowed" allow "$SCD_CLEAN" "$SCD_REPO" 'git commit -m test'
+scd_cwd_case "cwd inside the repo, dangerous diff: blocked" block "$SCD_DIRTY" "$SCD_REPO" 'git commit -m test'
+scd_cwd_case "cwd in a repo subdirectory, dangerous diff: blocked" block "$SCD_DIRTY" "$SCD_REPO/sub" 'git commit -m test'
+scd_cwd_case "leading absolute cd into the repo, clean diff: allowed" allow "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_REPO && git commit -m test"
+scd_cwd_case "leading absolute cd into the repo, dangerous diff: blocked" block "$SCD_DIRTY" "$SCD_OUTSIDE" "cd $SCD_REPO && git commit -m test"
+scd_cwd_case "leading relative cd into the repo, dangerous diff: blocked" block "$SCD_DIRTY" "$SCD_PARENT" 'cd repo && git commit -m test'
+scd_cwd_case "leading quoted cd into the repo, clean diff: allowed" allow "$SCD_CLEAN" "$SCD_OUTSIDE" "cd \"$SCD_REPO\" && git commit -m test"
+scd_cwd_case "a second cd before the commit fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_OUTSIDE && cd $SCD_REPO && git commit -m test"
+scd_cwd_case "cd after a semicolon fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "true; cd $SCD_REPO; git commit -m test"
+scd_cwd_case "cwd outside any repo still fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" 'git commit -m test'
+
+rm -rf "$SCD_OUTSIDE" "$SCD_PARENT"
+
 section "scan-commit-diff.sh -- self-scoping precision [found via pr-watch skill / CodeRabbit review of PR #10, 2026-09-01]"
 # This hook is registered unconditionally on the Bash matcher (the
 # dispatcher's "if" field that used to scope it to git-commit commands
