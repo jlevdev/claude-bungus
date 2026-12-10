@@ -25,18 +25,17 @@ Document everything in `CLAUDE.md` under a `## Deployment` section. All future d
 ## Universal pre-deploy checklist
 Run through this before every deployment:
 - [ ] All tests pass (run the test command from `CLAUDE.md`)
-- [ ] No tickets remain with Ticket Status `In Progress` on the project board
+- [ ] No open PRs that were meant to ship in this release
 - [ ] No `.env` files or secrets committed
 - [ ] All required environment variables are set in the target environment
 - [ ] Version number bumped (if the project uses versioning)
-- [ ] CHANGELOG updated (if applicable)
 - [ ] Branch is up to date with base branch (no merge conflicts)
 
 ## Production deployments
 **Always confirm with the user before deploying to production.** State the exact command you are about to run and wait for explicit approval.
 
 ## Platform-specific notes
-*(filled in during `/start-project` or first `/deploy` run)*
+*(filled in during the first `/deploy` run)*
 
 These notes expand based on your project type:
 - **Vercel / Netlify:** `vercel --prod` or `netlify deploy --prod`; check env vars in dashboard

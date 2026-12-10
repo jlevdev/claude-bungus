@@ -12,7 +12,7 @@ Pre-commit feedback on code the *human* just wrote — "tell me what to do bette
 
 ## How this differs from the rest of the review surface
 - **`pr-review`** analyzes a finished GitHub PR after the fact, via multiple subagents, and never blocks anything either — but it's a one-time deep pass on a whole PR's diff, not a quick pre-commit check you'd run repeatedly while working.
-- **`git-ship`'s reviewer gate** (`ticket-reviewer`, `silent-failure-hunter`, `test-coverage-reviewer`) is mandatory and blocks Ticket Status from reaching `Review` — it checks acceptance criteria, error handling, and test coverage. `check-in` checks none of that; it's purely about whether the code reads the way this language/framework is idiomatically written. Run `check-in` as often as you like; it doesn't replace `git-ship`'s gate and isn't a substitute for it.
+- **`git-ship`'s `code-review` step** checks the diff against the ticket's spec and the repo's coding standards before a PR opens. `check-in` doesn't check the spec; it's purely about whether the code reads the way this language/framework is idiomatically written. Run `check-in` as often as you like; it doesn't replace `code-review` and isn't a substitute for it.
 
 ## Steps
 

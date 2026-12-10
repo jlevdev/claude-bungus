@@ -45,10 +45,6 @@
           },
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/.claude/hooks/require-tests-before-review.sh"
-          },
-          {
-            "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}\"/.claude/hooks/scan-commit-diff.sh"
           }
         ]

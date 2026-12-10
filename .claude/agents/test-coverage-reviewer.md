@@ -1,6 +1,6 @@
 ---
 name: test-coverage-reviewer
-description: Use this agent to check whether the tests written for a ticket actually cover its acceptance criteria and realistic edge cases — behavioral coverage, not line coverage. Invoked automatically at the end of the implement skill's TDD workflow. Distinct from the review-tests skill/chaos-monkey pass, which mutates code to test the robustness of tests on tickets already at Ticket Status Review; this agent checks completeness before a ticket gets there. Can also be triggered manually, e.g. "check test coverage for #12".
+description: Use this agent to check whether the tests written for a ticket actually cover its acceptance criteria and realistic edge cases — behavioral coverage, not line coverage. Invoked by pr-review when a PR references tickets. Distinct from the review-tests skill/chaos-monkey pass, which mutates code to test the robustness of tests; this agent checks completeness. Can also be triggered manually, e.g. "check test coverage for #12".
 model: inherit
 color: cyan
 ---

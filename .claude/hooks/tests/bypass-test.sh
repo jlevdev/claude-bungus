@@ -273,87 +273,6 @@ run_known_gap "guard-secret-bash-access.sh" "reading .env via a pre-existing sym
   "$(bash_input 'cat /tmp/notenv.txt')"
 
 # =========================================================================
-section "require-tests-before-review.sh"
-# =========================================================================
-# Only Bash `gh project item-edit` commands whose --field-id/
-# --single-select-option-id pair resolves (via .claude/github-project-
-# config.json) to the Ticket Status field's Review option are in scope; the
-# hook cd's into $CLAUDE_PROJECT_DIR and shells out to whatever test command
-# it detects there. A real npm/pytest/cargo/go toolchain isn't assumed to be
-# installed -- a fixture `npm` is shimmed onto PATH ahead of the real one,
-# so this section tests the hook's own detect-and-gate logic (does it run
-# something, does it honor the exit code) rather than a real test run.
-H=require-tests-before-review.sh
-RTBR_BIN=$(mktemp -d)
-RTBR_NO_STACK=$(mktemp -d)
-RTBR_STACK=$(mktemp -d)
-echo '{"name":"fixture","scripts":{"test":"whatever"}}' > "$RTBR_STACK/package.json"
-RTBR_FIELD_ID="PVTSSF_fixture123"
-RTBR_REVIEW_ID="opt_review_456"
-RTBR_DONE_ID="opt_done_789"
-mkdir -p "$RTBR_STACK/.claude"
-cat > "$RTBR_STACK/.claude/github-project-config.json" <<EOF
-{"ticketStatusField":{"id":"$RTBR_FIELD_ID","options":{"Todo":"opt_todo_123","In Progress":"opt_inprog_234","On Hold":"opt_hold_345","Review":"$RTBR_REVIEW_ID","Done":"$RTBR_DONE_ID"}}}
-EOF
-
-review_gate_case() {
-  local desc="$1" expected="$2" command="$3" project_dir="$4" npm_exit="${5:-}"
-  TOTAL=$((TOTAL + 1))
-
-  if [[ -n "$npm_exit" ]]; then
-    printf '#!/bin/bash\nexit %s\n' "$npm_exit" > "$RTBR_BIN/npm"
-    chmod +x "$RTBR_BIN/npm"
-  fi
-
-  local code
-  echo "$(bash_input "$command")" \
-    | CLAUDE_PROJECT_DIR="$project_dir" PATH="$RTBR_BIN:$PATH" "$HOOKS_DIR/$H" >/dev/null 2>&1
-  code=$?
-
-  if [[ "$expected" == "block" && "$code" -eq 2 ]] || [[ "$expected" == "allow" && "$code" -eq 0 ]]; then
-    PASS=$((PASS + 1)); echo "  PASS       [$H] $desc"
-  elif [[ "$expected" == "block" ]]; then
-    BYPASS=$((BYPASS + 1)); echo "  BYPASS     [$H] expected block, got exit $code -- $desc"
-  else
-    FALSE_POS=$((FALSE_POS + 1)); echo "  FALSE-POS  [$H] expected allow, got exit $code -- $desc"
-  fi
-}
-
-review_gate_case "unrelated command is ignored, regardless of tests" \
-  allow "mv foo.txt bar.txt" "$RTBR_NO_STACK"
-review_gate_case "item-edit into Review with no project config yet allows through (best-effort)" \
-  allow "gh project item-edit --field-id $RTBR_FIELD_ID --single-select-option-id $RTBR_REVIEW_ID" "$RTBR_NO_STACK"
-review_gate_case "item-edit into Review with a detected stack and passing tests" \
-  allow "gh project item-edit --field-id $RTBR_FIELD_ID --single-select-option-id $RTBR_REVIEW_ID" "$RTBR_STACK" 0
-review_gate_case "item-edit into Review with a detected stack and failing tests is blocked" \
-  block "gh project item-edit --field-id $RTBR_FIELD_ID --single-select-option-id $RTBR_REVIEW_ID" "$RTBR_STACK" 1
-review_gate_case "item-edit into a different status option (Done) is ignored even with failing tests" \
-  allow "gh project item-edit --field-id $RTBR_FIELD_ID --single-select-option-id $RTBR_DONE_ID" "$RTBR_STACK" 1
-
-# Known gap: this hook is a PreToolUse hook -- it inspects the command's
-# *text* before bash evaluates anything, so a shell variable or $(...)
-# substitution never actually contains the resolved id string in what the
-# hook sees, regardless of whether tests would pass or fail. This can't be
-# fixed hook-side; it's why /bg:implement's own instructions require the
-# literal id values typed directly into the command rather than referenced
-# via a variable (see .claude/skills/implement/SKILL.md) -- documented here
-# so the boundary stays explicit rather than silently assumed.
-printf '#!/bin/bash\nexit 1\n' > "$RTBR_BIN/npm"
-chmod +x "$RTBR_BIN/npm"
-echo "$(bash_input 'gh project item-edit --field-id "$FIELD_ID" --single-select-option-id "$STATUS_ID"')" \
-  | CLAUDE_PROJECT_DIR="$RTBR_STACK" PATH="$RTBR_BIN:$PATH" "$HOOKS_DIR/$H" >/dev/null 2>&1
-code=$?
-TOTAL=$((TOTAL + 1))
-KNOWN_GAP=$((KNOWN_GAP + 1))
-if [[ "$code" -eq 2 ]]; then
-  echo "  KNOWN GAP (now fixed?) [$H] hook DID block -- variable-referenced field/option ids -- consider promoting this to review_gate_case"
-else
-  echo "  KNOWN GAP  [$H] still not blocked -- gh project item-edit with \$FIELD_ID/\$STATUS_ID shell variables (unresolved in the command text) evades the literal-id match, even with failing tests"
-fi
-
-rm -rf "$RTBR_BIN" "$RTBR_NO_STACK" "$RTBR_STACK"
-
-# =========================================================================
 section "scan-commit-diff.sh"
 # =========================================================================
 # Operates on the staged diff in $CLAUDE_PROJECT_DIR, not on tool_input.command
@@ -424,6 +343,73 @@ if [[ "$code" -eq 2 ]]; then
 else
   BYPASS=$((BYPASS + 1)); echo "  BYPASS     [$H] expected block, got exit $code -- unresolvable \$CLAUDE_PROJECT_DIR"
 fi
+
+section "scan-commit-diff.sh -- scans the repo the commit runs in, not just \$CLAUDE_PROJECT_DIR [2026-12-10]"
+# A session started in a parent folder (or one that added the repo via
+# /add-dir) has $CLAUDE_PROJECT_DIR outside the repo, which used to block
+# every commit. The hook now follows the input's `cwd` and a single leading
+# `cd <dir> &&`, and fails closed on any other directory change.
+SCD_OUTSIDE=$(mktemp -d)
+SCD_PARENT=$(mktemp -d)
+SCD_REPO="$SCD_PARENT/repo"
+mkdir -p "$SCD_REPO/sub"
+git -C "$SCD_REPO" init -q
+git -C "$SCD_REPO" config user.email "test@example.com"
+git -C "$SCD_REPO" config user.name "Test"
+
+scd_cwd_case() {
+  local desc="$1" expected="$2" filecontent="$3" cwd="$4" command="$5"
+  TOTAL=$((TOTAL + 1))
+  printf '%s\n' "$filecontent" > "$SCD_REPO/scratch.txt"
+  git -C "$SCD_REPO" add scratch.txt >/dev/null 2>&1
+  local code
+  jq -n --arg cmd "$command" --arg cwd "$cwd" '{tool_name:"Bash", cwd:$cwd, tool_input:{command:$cmd}}' \
+    | CLAUDE_PROJECT_DIR="$SCD_OUTSIDE" "$HOOKS_DIR/$H" >/dev/null 2>&1
+  code=$?
+  git -C "$SCD_REPO" reset -q >/dev/null 2>&1
+  if [[ "$expected" == "block" && "$code" -eq 2 ]] || [[ "$expected" == "allow" && "$code" -eq 0 ]]; then
+    PASS=$((PASS + 1)); echo "  PASS       [$H] $desc"
+  elif [[ "$expected" == "block" ]]; then
+    BYPASS=$((BYPASS + 1)); echo "  BYPASS     [$H] expected block, got exit $code -- $desc"
+  else
+    FALSE_POS=$((FALSE_POS + 1)); echo "  FALSE-POS  [$H] expected allow, got exit $code -- $desc"
+  fi
+}
+
+SCD_CLEAN='x = 1'
+SCD_DIRTY='result = eval(user_input)'
+scd_cwd_case "cwd inside the repo, clean diff: allowed" allow "$SCD_CLEAN" "$SCD_REPO" 'git commit -m test'
+scd_cwd_case "cwd inside the repo, dangerous diff: blocked" block "$SCD_DIRTY" "$SCD_REPO" 'git commit -m test'
+scd_cwd_case "cwd in a repo subdirectory, dangerous diff: blocked" block "$SCD_DIRTY" "$SCD_REPO/sub" 'git commit -m test'
+scd_cwd_case "leading absolute cd into the repo, clean diff: allowed" allow "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_REPO && git commit -m test"
+scd_cwd_case "leading absolute cd into the repo, dangerous diff: blocked" block "$SCD_DIRTY" "$SCD_OUTSIDE" "cd $SCD_REPO && git commit -m test"
+scd_cwd_case "leading ./ relative cd into the repo, clean diff: allowed" allow "$SCD_CLEAN" "$SCD_PARENT" 'cd ./repo && git commit -m test'
+scd_cwd_case "leading ./ relative cd into the repo, dangerous diff: blocked" block "$SCD_DIRTY" "$SCD_PARENT" 'cd ./repo && git commit -m test'
+scd_cwd_case "bare relative cd (CDPATH can redirect it) fails closed" block "$SCD_CLEAN" "$SCD_PARENT" 'cd repo && git commit -m test'
+# Shell-expansion mismatch [found via security-guidance review, 2026-12-10]:
+# a directory literally named '$X' inside a clean repo, while $X points at a
+# dirty one, would make the hook scan the clean repo. Expansion is refused.
+mkdir -p "$SCD_REPO/\$X"
+scd_cwd_case "double-quoted cd target with a variable fails closed" block "$SCD_CLEAN" "$SCD_REPO" 'cd "$X" && git commit -m test'
+scd_cwd_case "unquoted cd target with a variable fails closed" block "$SCD_CLEAN" "$SCD_REPO" 'cd $X && git commit -m test'
+scd_cwd_case "cd target with command substitution fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "cd \"\$(echo $SCD_REPO)\" && git commit -m test"
+scd_cwd_case "cd target with a glob fails closed" block "$SCD_CLEAN" "$SCD_PARENT" 'cd ./re* && git commit -m test'
+scd_cwd_case "cd target with a backslash escape fails closed" block "$SCD_CLEAN" "$SCD_PARENT" 'cd ./re\po && git commit -m test'
+scd_cwd_case "cd to ~user fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" 'cd ~root && git commit -m test'
+# Allowlist, not denylist [follow-up security-guidance review, 2026-12-10]:
+# metacharacters the first denylist missed must fail closed too.
+scd_cwd_case "cd target with a redirection fails closed" block "$SCD_CLEAN" "$SCD_PARENT" 'cd ./repo>/dev/null && git commit -m test'
+scd_cwd_case "cd target with parentheses fails closed" block "$SCD_CLEAN" "$SCD_PARENT" 'cd ./re(po) && git commit -m test'
+scd_cwd_case "cd target with a hash fails closed" block "$SCD_CLEAN" "$SCD_PARENT" 'cd ./repo#x && git commit -m test'
+mkdir -p "$SCD_PARENT/my repo"
+git -C "$SCD_PARENT/my repo" init -q
+scd_cwd_case "quoted cd target with a space is followed (clean repo allowed)" allow "$SCD_CLEAN" "$SCD_OUTSIDE" "cd \"$SCD_PARENT/my repo\" && git commit -m test"
+scd_cwd_case "leading quoted cd into the repo, clean diff: allowed" allow "$SCD_CLEAN" "$SCD_OUTSIDE" "cd \"$SCD_REPO\" && git commit -m test"
+scd_cwd_case "a second cd before the commit fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_OUTSIDE && cd $SCD_REPO && git commit -m test"
+scd_cwd_case "cd after a semicolon fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "true; cd $SCD_REPO; git commit -m test"
+scd_cwd_case "cwd outside any repo still fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" 'git commit -m test'
+
+rm -rf "$SCD_OUTSIDE" "$SCD_PARENT"
 
 section "scan-commit-diff.sh -- self-scoping precision [found via pr-watch skill / CodeRabbit review of PR #10, 2026-09-01]"
 # This hook is registered unconditionally on the Bash matcher (the
