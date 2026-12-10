@@ -184,18 +184,37 @@ if [[ "$DIFF_REF" == "--cached" ]]; then
       DIFF_REF="HEAD"
     fi
   else
-    STRIPPED=$(echo "$COMMAND" | sed -E '
+    # A message read from a file (-F <file>, --file=<file>) is a flag value,
+    # not a pathspec. `-F - <<'EOF'` feeds the message on stdin: its body
+    # lines come after the commit line, so only the commit line itself is
+    # checked, with the heredoc operator removed. A pathspec on that line
+    # (`git commit -F - <<'EOF' f.py`) is still caught.
+    PATHSPEC_TEXT="$COMMAND"
+    if echo "$COMMAND" | grep -qE -- '(-F|--file)([[:space:]]|=).*<<'; then
+      PATHSPEC_TEXT=$(echo "$COMMAND" | grep -m1 -E '\bgit[[:space:]]+commit\b' \
+        | sed -E "s/<<-?[[:space:]]*[\"']?[A-Za-z0-9_]+[\"']?//")
+    fi
+    STRIPPED=$(echo "$PATHSPEC_TEXT" | sed -E '
       s/^.*\bgit[[:space:]]+commit\b//;
-      s/(-m|--message)[[:space:]]+"[^"]*"//g;
-      s/(-m|--message)[[:space:]]+'"'"'[^'"'"']*'"'"'//g;
+      s/(-m|--message|-F|--file)[[:space:]]+"[^"]*"//g;
+      s/(-m|--message|-F|--file)[[:space:]]+'"'"'[^'"'"']*'"'"'//g;
       s/(-m|--message)[[:space:]]+\$\([^)]*\)//g;
-      s/(-m|--message)[[:space:]]+[^[:space:]"'"'"'$]+//g;
+      s/(-m|--message|-F|--file)[[:space:]]+[^[:space:]"'"'"'$]+//g;
+      s/--file=[^[:space:]]+//g;
       s/(^|[[:space:]])--?(a|all|amend|no-edit|no-verify|verbose|v|quiet|q|signoff|s|edit|e)\b//g;
     ')
     if echo "$STRIPPED" | grep -qE '[^[:space:]]'; then
       DIFF_REF="HEAD"
     fi
   fi
+fi
+
+# A repo with no commits has no HEAD, so `git diff HEAD` fails and every
+# -a/pathspec commit would be blocked, including a new repo's first commit.
+# Diff against the empty tree instead: it lists everything in the working
+# tree that git tracks, which is what that first commit will contain.
+if [[ "$DIFF_REF" == "HEAD" ]] && ! git rev-parse --verify -q HEAD >/dev/null; then
+  DIFF_REF=$(git hash-object -t tree /dev/null)
 fi
 
 CHANGED_FILES=$(git diff "$DIFF_REF" --name-only 2>&1)

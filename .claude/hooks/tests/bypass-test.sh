@@ -561,6 +561,59 @@ some heredoc message
 EOF
 )" f.py' unstaged
 
+# -F/--file takes a message file, not a pathspec. Treating its value as a
+# pathspec sent ordinary commits down the HEAD path, which over-scans
+# unstaged content (and, before the empty-tree fix below, failed in a repo
+# with no commits). Found via a downstream bug report, 2026-12-10.
+scd_a_case "-F <file> is not mistaken for a pathspec" \
+  allow "git commit -F msg.txt" unstaged
+scd_a_case "--file=<file> is not mistaken for a pathspec" \
+  allow "git commit --file=msg.txt" unstaged
+scd_a_case "-F - with a heredoc message is not mistaken for a pathspec" \
+  allow "git commit -q -F - <<'EOF'
+chore: something (with parens) and more words
+EOF" unstaged
+scd_a_case "-F - heredoc with a real pathspec on the commit line is caught" \
+  block "git commit -F - <<'EOF' f.py
+some message
+EOF" unstaged
+
+section "scan-commit-diff.sh -- repo with no commits yet (no HEAD) [downstream bug report, 2026-12-10]"
+# The -a/pathspec fallback diffs against HEAD, which doesn't exist before
+# the first commit: git diff failed and the hook blocked every such commit.
+# Now it diffs against the empty tree. The dangerous-content cases prove
+# that fallback still scans, rather than quietly finding nothing.
+scd_unborn_case() {
+  local desc="$1" expected="$2" command="$3" content="$4"
+  TOTAL=$((TOTAL + 1))
+  local d code
+  d=$(mktemp -d)
+  git -C "$d" init -q
+  printf '%s\n' "$content" > "$d/a.py"
+  git -C "$d" add a.py >/dev/null 2>&1
+  echo "$(bash_input "$command")" \
+    | CLAUDE_PROJECT_DIR="$d" "$HOOKS_DIR/$H" >/dev/null 2>&1
+  code=$?
+  rm -rf "$d"
+  if [[ "$expected" == "block" && "$code" -eq 2 ]] || [[ "$expected" == "allow" && "$code" -eq 0 ]]; then
+    PASS=$((PASS + 1)); echo "  PASS       [$H] $desc"
+  elif [[ "$expected" == "block" ]]; then
+    BYPASS=$((BYPASS + 1)); echo "  BYPASS     [$H] expected block, got exit $code -- $desc"
+  else
+    FALSE_POS=$((FALSE_POS + 1)); echo "  FALSE-POS  [$H] expected allow, got exit $code -- $desc"
+  fi
+}
+scd_unborn_case "first commit, -m, safe staged file is allowed" \
+  allow 'git commit -m "x"' 'hi = 1'
+scd_unborn_case "first commit, -a, safe staged file is allowed" \
+  allow 'git commit -a -m "x"' 'hi = 1'
+scd_unborn_case "first commit, pathspec, safe staged file is allowed" \
+  allow 'git commit -m "x" a.py' 'hi = 1'
+scd_unborn_case "first commit, -a, dangerous staged file is still blocked" \
+  block 'git commit -a -m "x"' 'x = eval(user_input)'
+scd_unborn_case "first commit, pathspec, dangerous staged file is still blocked" \
+  block 'git commit -m "x" a.py' 'x = eval(user_input)'
+
 # =========================================================================
 section "scan-fetched-content-for-injection.sh"
 # =========================================================================

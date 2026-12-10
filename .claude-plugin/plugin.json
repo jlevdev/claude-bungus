@@ -1,7 +1,7 @@
 {
   "name": "bg",
   "displayName": "claude-bungus",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Matt Pocock's engineering skills (grill → spec → tickets → TDD → review) on plain GitHub issues, plus security hooks, PR review/watch, and reviewer subagents.",
   "author": {
     "name": "James LeVasseur"
