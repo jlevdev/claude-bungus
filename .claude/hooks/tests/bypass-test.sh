@@ -499,6 +499,26 @@ section "scan-commit-diff.sh -- git commit -a/--all bypass [found via pr-review 
 # `--cached` missed them entirely. Fixed by switching to `git diff HEAD`
 # (staged + unstaged) whenever -a/--all is detected in the command text.
 
+# Checks a scan-commit-diff.sh result. "warn" means exit 0 *with* a
+# warning shown to the agent; "allow" means exit 0 with no warning.
+scd_report() {
+  local desc="$1" expected="$2" code="$3" out="$4" got
+  if [[ "$code" -eq 2 ]]; then got=block
+  elif [[ "$code" -eq 0 ]] && echo "$out" | grep -q additionalContext; then got=warn
+  elif [[ "$code" -eq 0 ]]; then got=allow
+  else got="exit $code"
+  fi
+  if [[ "$got" == "$expected" ]]; then
+    PASS=$((PASS + 1)); echo "  PASS       [$H] $desc"
+  elif [[ "$expected" == "block" ]]; then
+    BYPASS=$((BYPASS + 1)); echo "  BYPASS     [$H] expected block, got $got -- $desc"
+  elif [[ "$got" == "block" ]]; then
+    FALSE_POS=$((FALSE_POS + 1)); echo "  FALSE-POS  [$H] expected $expected, got block -- $desc"
+  else
+    BYPASS=$((BYPASS + 1)); echo "  BYPASS     [$H] expected $expected, got $got -- $desc"
+  fi
+}
+
 scd_a_case() {
   local desc="$1" expected="$2" command="$3" stage="$4"
   TOTAL=$((TOTAL + 1))
@@ -512,18 +532,12 @@ scd_a_case() {
   git -C "$d" commit -q -m init >/dev/null 2>&1
   printf 'x = eval(user_input)\n' > "$d/f.py"
   [[ "$stage" == "staged" ]] && git -C "$d" add f.py >/dev/null 2>&1
-  local code
-  echo "$(bash_input "$command")" \
-    | CLAUDE_PROJECT_DIR="$d" "$HOOKS_DIR/$H" >/dev/null 2>&1
+  local code out
+  out=$(echo "$(bash_input "$command")" \
+    | CLAUDE_PROJECT_DIR="$d" "$HOOKS_DIR/$H" 2>/dev/null)
   code=$?
   rm -rf "$d"
-  if [[ "$expected" == "block" && "$code" -eq 2 ]] || [[ "$expected" == "allow" && "$code" -eq 0 ]]; then
-    PASS=$((PASS + 1)); echo "  PASS       [$H] $desc"
-  elif [[ "$expected" == "block" ]]; then
-    BYPASS=$((BYPASS + 1)); echo "  BYPASS     [$H] expected block, got exit $code -- $desc"
-  else
-    FALSE_POS=$((FALSE_POS + 1)); echo "  FALSE-POS  [$H] expected allow, got exit $code -- $desc"
-  fi
+  scd_report "$desc" "$expected" "$code" "$out"
 }
 
 scd_a_case "git commit -a with dangerous unstaged tracked content is blocked" \
@@ -539,10 +553,20 @@ section "scan-commit-diff.sh -- git commit <pathspec> bypass [found via pr-revie
 # content too), via a bare filename instead of a flag. Fixed with a
 # best-effort heuristic: strip -m/--message's value and known no-value
 # flags, and if anything's left over, treat it as a possible pathspec.
-scd_a_case "bare pathspec (git commit f.py) with dangerous unstaged content is blocked" \
-  block "git commit f.py" unstaged
-scd_a_case "-m plus pathspec (git commit -m msg f.py) with dangerous unstaged content is blocked" \
-  block 'git commit -m "fix" f.py' unstaged
+# That guess fires on far more than real pathspecs, so since PR #17
+# unstaged findings it widens to *warn* (exit 0 + a message to the agent)
+# instead of blocking. Staged findings and -a/--all still block.
+scd_a_case "pathspec commit with dangerous content actually staged still blocks" \
+  block "git commit f.py" staged
+scd_a_case "a script that merely mentions git commit on its own line warns, not blocks" \
+  warn "python3 - <<'PY'
+print(\"
+git commit -m x\")
+PY" unstaged
+scd_a_case "bare pathspec (git commit f.py) with dangerous unstaged content is flagged" \
+  warn "git commit f.py" unstaged
+scd_a_case "-m plus pathspec (git commit -m msg f.py) with dangerous unstaged content is flagged" \
+  warn 'git commit -m "fix" f.py' unstaged
 scd_a_case "plain -m with an UNQUOTED single-word message is not mistaken for a pathspec" \
   allow "git commit -m test" unstaged
 scd_a_case "heredoc message (this project's own git-commit convention) is not mistaken for a pathspec" \
@@ -555,11 +579,84 @@ scd_a_case "heredoc message body containing a parenthesis is still not mistaken 
 fix(x): correct behavior (see PR #3)
 EOF
 )"' unstaged
-scd_a_case "heredoc message with a real trailing pathspec is caught [found via pr-watch skill / CodeRabbit review, 2026-08-14]" \
-  block 'git commit -m "$(cat <<'"'"'EOF'"'"'
+scd_a_case "heredoc message with a real trailing pathspec is flagged [found via pr-watch skill / CodeRabbit review, 2026-08-14]" \
+  warn 'git commit -m "$(cat <<'"'"'EOF'"'"'
 some heredoc message
 EOF
 )" f.py' unstaged
+
+# -F/--file takes a message file, not a pathspec. Treating its value as a
+# pathspec sent ordinary commits down the HEAD path, which over-scans
+# unstaged content (and, before the empty-tree fix below, failed in a repo
+# with no commits). Found via a downstream bug report, 2026-12-10.
+scd_a_case "-F <file> is not mistaken for a pathspec" \
+  allow "git commit -F msg.txt" unstaged
+scd_a_case "--file=<file> is not mistaken for a pathspec" \
+  allow "git commit --file=msg.txt" unstaged
+# Heredoc bodies aren't parsed (see the hook), so this widens the scan to
+# unstaged content. Deliberate: over-scanning is the safe direction.
+scd_a_case "-F - with a heredoc message widens the scan to unstaged content" \
+  warn "git commit -q -F - <<'EOF'
+chore: something (with parens) and more words
+EOF" unstaged
+scd_a_case "an indented fake closing delimiter can't hide (flagged) a later pathspec commit [Greptile review of PR #17]" \
+  warn "git commit -F - <<'EOF'
+ EOF
+git commit -F - <<'HIDE'
+EOF
+git commit f.py -F msg.txt" unstaged
+scd_a_case "a quoted fake heredoc operator can't hide (flagged) a later pathspec commit [Greptile review of PR #17]" \
+  warn "git commit -F \"<<'EOF'\"
+git commit f.py -m wip" unstaged
+scd_a_case "-F - heredoc with a real pathspec on the commit line is flagged" \
+  warn "git commit -F - <<'EOF' f.py
+some message
+EOF" unstaged
+scd_a_case "a second commit with a pathspec after a -F heredoc is flagged [CodeRabbit review of PR #17]" \
+  warn "git commit -F - <<'EOF'
+first
+EOF
+git commit f.py -F - <<'EOF'
+second
+EOF" unstaged
+
+section "scan-commit-diff.sh -- repo with no commits yet (no HEAD) [downstream bug report, 2026-12-10]"
+# The -a/pathspec fallback diffs against HEAD, which doesn't exist before
+# the first commit: git diff failed and the hook blocked every such commit.
+# Now it diffs against the empty tree. The dangerous-content cases prove
+# that fallback still scans, rather than quietly finding nothing.
+scd_unborn_case() {
+  local desc="$1" expected="$2" command="$3" content="$4" worktree="${5:-}"
+  TOTAL=$((TOTAL + 1))
+  local d code
+  d=$(mktemp -d)
+  git -C "$d" init -q
+  printf '%s\n' "$content" > "$d/a.py"
+  git -C "$d" add a.py >/dev/null 2>&1
+  [[ -n "$worktree" ]] && printf '%s\n' "$worktree" > "$d/a.py"
+  local out
+  out=$(echo "$(bash_input "$command")" \
+    | CLAUDE_PROJECT_DIR="$d" "$HOOKS_DIR/$H" 2>/dev/null)
+  code=$?
+  rm -rf "$d"
+  scd_report "$desc" "$expected" "$code" "$out"
+}
+scd_unborn_case "first commit, -m, safe staged file is allowed" \
+  allow 'git commit -m "x"' 'hi = 1'
+scd_unborn_case "first commit, -a, safe staged file is allowed" \
+  allow 'git commit -a -m "x"' 'hi = 1'
+scd_unborn_case "first commit, pathspec, safe staged file is allowed" \
+  allow 'git commit -m "x" a.py' 'hi = 1'
+scd_unborn_case "first commit, -a, dangerous staged file is still blocked" \
+  block 'git commit -a -m "x"' 'x = eval(user_input)'
+scd_unborn_case "first commit, pathspec, dangerous staged file is still blocked" \
+  block 'git commit -m "x" a.py' 'x = eval(user_input)'
+# The fallback diff reads the working tree; git commits the index. An
+# unrecognised flag triggers the fallback without changing what's committed,
+# so a dangerous staged line hidden behind a safe working-tree edit must
+# still be caught. [CodeRabbit review of PR #17]
+scd_unborn_case "first commit, fallback flag, dangerous staged line behind a safe working-tree edit is blocked" \
+  block 'git commit --allow-empty -m init' 'x = eval(user_input)' 'safe = 1'
 
 # =========================================================================
 section "scan-fetched-content-for-injection.sh"
