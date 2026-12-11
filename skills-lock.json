@@ -80,14 +80,6 @@
       "source": "mattpocock/skills",
       "sourceType": "github"
     },
-    "implement": {
-      "commit": "de544d8daf3a6da0c6e55fee8b0c136bef0b1b8e",
-      "computedHash": "317f803d6c930c75f90f332c17fa841f6484b1b4e7b533c3a18bb04e4ce488bc",
-      "installMode": "copy",
-      "skillPath": "skills/engineering/implement/SKILL.md",
-      "source": "mattpocock/skills",
-      "sourceType": "github"
-    },
     "implement-spec": {
       "commit": "de544d8daf3a6da0c6e55fee8b0c136bef0b1b8e",
       "computedHash": "e7c9931a6b11f437d035be6138870be99e924ff717b5c568e80b4252cf316a2e",

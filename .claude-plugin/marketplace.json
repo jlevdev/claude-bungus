@@ -8,7 +8,7 @@
     {
       "name": "bg",
       "source": ".",
-      "description": "Matt Pocock's engineering skills (grill → spec → tickets → TDD → review) on plain GitHub issues, plus security hooks, PR review/watch, and reviewer subagents."
+      "description": "Matt Pocock's engineering skills (grill → spec → tickets → TDD → review) on plain GitHub issues, plus security hooks and PR create/watch skills."
     }
   ]
 }

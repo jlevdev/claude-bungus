@@ -22,13 +22,19 @@
 #     accidental second fetch call silently ate them).
 #
 # Blocking conditions (merge conflicts, blocked/dirty state, changes
-# requested, failing CI) are never filtered by decided-state at all --
-# they're states, not discrete events, and a still-failing CI check
-# must never go silent just because it was seen (or dismissed) on an
-# earlier scan. There is deliberately no "mark blocking as decided"
-# mode. (Also found via the pr-review skill, same review round: the
-# previous version tracked decided_blocking_keys and would hide an
-# ongoing failure after the first scan saw it.)
+# requested, failing CI) are states, not events, so they are never
+# marked decided for good: an earlier version that did so hid an ongoing
+# failure after the first scan saw it (found via CodeRabbit's review of
+# PR #3, 2026-08-14). What the user dismisses is *acknowledged* for one
+# watch session instead:
+#   ... mark blocking <key>   hides that exact key from `blocking`
+#   ... reset-blocking        clears every acknowledgement; pr-watch
+#                             calls this at the start of each invocation
+# Acknowledged conditions that still hold are reported under
+# `acknowledged_blocking`, so the final report can name them. A key
+# carries the failing check names, so a different failure is a new key
+# and surfaces again. "Merge blocked" is skipped while checks are still
+# running: it's usually just the pending required checks, not a decision.
 #
 # Known limitation, not silently hidden: a review thread is tracked by
 # its stable thread ID, so a *new reply* landing in an already-decided
@@ -50,20 +56,26 @@
 
 set -euo pipefail
 
-PR_NUM="${1:?usage: find-open-issues.sh <pr-number> <owner> <repo> <state-file-path> [mark <thread|comment> <id>]}"
-OWNER="${2:?usage: find-open-issues.sh <pr-number> <owner> <repo> <state-file-path> [mark <thread|comment> <id>]}"
-REPO="${3:?usage: find-open-issues.sh <pr-number> <owner> <repo> <state-file-path> [mark <thread|comment> <id>]}"
-STATE_FILE="${4:?usage: find-open-issues.sh <pr-number> <owner> <repo> <state-file-path> [mark <thread|comment> <id>]}"
+PR_NUM="${1:?usage: find-open-issues.sh <pr-number> <owner> <repo> <state-file-path> [mark <thread|comment|blocking> <id> | reset-blocking]}"
+OWNER="${2:?usage: find-open-issues.sh <pr-number> <owner> <repo> <state-file-path> [mark <thread|comment|blocking> <id> | reset-blocking]}"
+REPO="${3:?usage: find-open-issues.sh <pr-number> <owner> <repo> <state-file-path> [mark <thread|comment|blocking> <id> | reset-blocking]}"
+STATE_FILE="${4:?usage: find-open-issues.sh <pr-number> <owner> <repo> <state-file-path> [mark <thread|comment|blocking> <id> | reset-blocking]}"
 MODE="${5:-fetch}"
 
 mkdir -p "$(dirname "$STATE_FILE")"
 if [[ ! -f "$STATE_FILE" ]]; then
-  echo '{"decided_thread_ids": [], "decided_comment_ids": []}' > "$STATE_FILE"
+  echo '{"decided_thread_ids": [], "decided_comment_ids": [], "acknowledged_blocking_keys": []}' > "$STATE_FILE"
+fi
+
+if [[ "$MODE" == "reset-blocking" ]]; then
+  NEW_STATE=$(jq '.acknowledged_blocking_keys = []' "$STATE_FILE")
+  echo "$NEW_STATE" > "$STATE_FILE"
+  exit 0
 fi
 
 if [[ "$MODE" == "mark" ]]; then
-  TYPE="${6:?usage: find-open-issues.sh <pr-number> <owner> <repo> <state-file-path> mark <thread|comment> <id>}"
-  ID="${7:?usage: find-open-issues.sh <pr-number> <owner> <repo> <state-file-path> mark <thread|comment> <id>}"
+  TYPE="${6:?usage: find-open-issues.sh <pr-number> <owner> <repo> <state-file-path> mark <thread|comment|blocking> <id>}"
+  ID="${7:?usage: find-open-issues.sh <pr-number> <owner> <repo> <state-file-path> mark <thread|comment|blocking> <id>}"
   STATE=$(cat "$STATE_FILE")
   case "$TYPE" in
     thread)
@@ -72,8 +84,11 @@ if [[ "$MODE" == "mark" ]]; then
     comment)
       NEW_STATE=$(jq --arg id "$ID" '.decided_comment_ids = ((.decided_comment_ids // []) + [$id] | unique)' <<< "$STATE")
       ;;
+    blocking)
+      NEW_STATE=$(jq --arg id "$ID" '.acknowledged_blocking_keys = ((.acknowledged_blocking_keys // []) + [$id] | unique)' <<< "$STATE")
+      ;;
     *)
-      echo "find-open-issues.sh: unknown mark type '$TYPE' (expected 'thread' or 'comment')" >&2
+      echo "find-open-issues.sh: unknown mark type '$TYPE' (expected 'thread', 'comment' or 'blocking')" >&2
       exit 1
       ;;
   esac
@@ -169,10 +184,12 @@ NEW_COMMENTS=$(jq -c --slurpfile decided <(printf '%s' "$DECIDED_COMMENTS") '
 
 # Always computed fresh, never filtered by prior "decided" state -- see
 # file header. A blocking condition is a state, not an event.
-BLOCKING=$(jq -c '
+ALL_BLOCKING=$(jq -c '
+  (any(.statusCheckRollup[]?;
+       if has("status") then .status != "COMPLETED" else (.state // "") == "PENDING" end)) as $pending |
   ([
     (select(.mergeable == "CONFLICTING") | {key: "mergeable:CONFLICTING", desc: "Merge conflicts must be resolved"}),
-    (select(.mergeStateStatus == "BLOCKED") | {key: "mergeStateStatus:BLOCKED", desc: "Merge is blocked (required checks or reviews not satisfied)"}),
+    (select(.mergeStateStatus == "BLOCKED" and ($pending | not)) | {key: "mergeStateStatus:BLOCKED", desc: "Merge is blocked (required checks or reviews not satisfied)"}),
     (select(.mergeStateStatus == "DIRTY") | {key: "mergeStateStatus:DIRTY", desc: "Merge conflicts present"}),
     (select(.reviewDecision == "CHANGES_REQUESTED") | {key: "reviewDecision:CHANGES_REQUESTED", desc: "A reviewer requested changes"})
   ]) as $simple |
@@ -182,6 +199,9 @@ BLOCKING=$(jq -c '
                     desc: ("CI checks failing: " + ($failing | map(.name) | join(", ")))}]
              else [] end)
 ' <<< "$CORE")
+ACKED_BLOCKING=$(jq -c '.acknowledged_blocking_keys // []' <<< "$STATE")
+BLOCKING=$(jq -c --argjson acked "$ACKED_BLOCKING" '[.[] | select(.key as $k | $acked | index($k) == null)]' <<< "$ALL_BLOCKING")
+ACKNOWLEDGED=$(jq -c --argjson acked "$ACKED_BLOCKING" '[.[] | select(.key as $k | $acked | index($k) != null)]' <<< "$ALL_BLOCKING")
 
 # Same MAX_ARG_STRLEN reasoning as the pagination merge above --
 # $open_threads in particular can hold full comment bodies for every
@@ -194,11 +214,13 @@ jq -n \
   --slurpfile open_threads <(printf '%s' "$OPEN_THREADS") \
   --slurpfile new_comments <(printf '%s' "$NEW_COMMENTS") \
   --slurpfile blocking <(printf '%s' "$BLOCKING") \
+  --slurpfile acknowledged <(printf '%s' "$ACKNOWLEDGED") \
   '
   ($core[0]) as $core |
   ($open_threads[0]) as $open_threads |
   ($new_comments[0]) as $new_comments |
   ($blocking[0]) as $blocking |
+  ($acknowledged[0]) as $acknowledged |
   {
     title: $core.title,
     url: $core.url,
@@ -211,5 +233,7 @@ jq -n \
     blocking_count: ($blocking | length),
     open_threads: $open_threads,
     new_comments: $new_comments,
-    blocking: $blocking
+    blocking: $blocking,
+    acknowledged_blocking: $acknowledged,
+    checks: [$core.statusCheckRollup[]? | {name: (.name // .context), result: (.conclusion // .state // .status)}]
   }'
