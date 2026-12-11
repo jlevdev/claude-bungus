@@ -185,14 +185,30 @@ if [[ "$DIFF_REF" == "--cached" ]]; then
     fi
   else
     # A message read from a file (-F <file>, --file=<file>) is a flag value,
-    # not a pathspec. `-F - <<'EOF'` feeds the message on stdin: its body
-    # lines come after the commit line, so only the commit line itself is
-    # checked, with the heredoc operator removed. A pathspec on that line
-    # (`git commit -F - <<'EOF' f.py`) is still caught.
+    # not a pathspec. `-F - <<'EOF'` feeds the message on stdin: drop each
+    # heredoc operator and its body (up to the closing delimiter line), and
+    # keep every other line. Only the body is dropped, not what follows it:
+    # a later command in the same call (`... EOF` then `git commit f.py -F -
+    # <<'EOF'`) still leaves its pathspec behind. Keeping only the first
+    # commit line missed exactly that, found via CodeRabbit's review of
+    # PR #17, 2026-12-10. A pathspec on the operator's own line (`git
+    # commit -F - <<'EOF' f.py`) is still caught too.
     PATHSPEC_TEXT="$COMMAND"
     if echo "$COMMAND" | grep -qE -- '(-F|--file)([[:space:]]|=).*<<'; then
-      PATHSPEC_TEXT=$(echo "$COMMAND" | grep -m1 -E '\bgit[[:space:]]+commit\b' \
-        | sed -E "s/<<-?[[:space:]]*[\"']?[A-Za-z0-9_]+[\"']?//")
+      PATHSPEC_TEXT=$(printf '%s\n' "$COMMAND" | awk -v sq="'" '
+        BEGIN { op = "<<-?[ \t]*[\"" sq "]?[A-Za-z0-9_]+[\"" sq "]?" }
+        delim != "" {
+          line = $0; gsub(/^[ \t]+|[ \t]+$/, "", line)
+          if (line == delim) delim = ""
+          next
+        }
+        match($0, op) {
+          delim = substr($0, RSTART, RLENGTH)
+          gsub("^<<-?[ \t]*|[\"" sq "]", "", delim)
+          $0 = substr($0, 1, RSTART - 1) substr($0, RSTART + RLENGTH)
+        }
+        { print }
+      ')
     fi
     STRIPPED=$(echo "$PATHSPEC_TEXT" | sed -E '
       s/^.*\bgit[[:space:]]+commit\b//;
@@ -217,12 +233,27 @@ if [[ "$DIFF_REF" == "HEAD" ]] && ! git rev-parse --verify -q HEAD >/dev/null; t
   DIFF_REF=$(git hash-object -t tree /dev/null)
 fi
 
-CHANGED_FILES=$(git diff "$DIFF_REF" --name-only 2>&1)
-GIT_RC=$?
-if [[ "$GIT_RC" -ne 0 ]]; then
-  echo "Blocked: can't verify this commit is safe -- 'git diff $DIFF_REF --name-only' failed (git said: $CHANGED_FILES). Refusing to allow an unscanned commit; resolve the git error and retry." >&2
-  exit 2
-fi
+# The fallback diff (HEAD or the empty tree) compares against the working
+# tree, not the index. When the fallback fires on something that isn't
+# really -a or a pathspec (an unrecognised flag like --allow-empty), git
+# commits the index, which can differ: a staged dangerous line overwritten in
+# the working tree would go unscanned. So the staged diff is always
+# scanned, and the fallback is scanned as well, never instead. Found via
+# CodeRabbit's review of PR #17, 2026-12-10.
+DIFF_REFS=("--cached")
+[[ "$DIFF_REF" != "--cached" ]] && DIFF_REFS+=("$DIFF_REF")
+
+CHANGED_FILES=""
+for ref in "${DIFF_REFS[@]}"; do
+  REF_FILES=$(git diff "$ref" --name-only 2>&1)
+  GIT_RC=$?
+  if [[ "$GIT_RC" -ne 0 ]]; then
+    echo "Blocked: can't verify this commit is safe -- 'git diff $ref --name-only' failed (git said: $REF_FILES). Refusing to allow an unscanned commit; resolve the git error and retry." >&2
+    exit 2
+  fi
+  CHANGED_FILES+="$REF_FILES"$'\n'
+done
+CHANGED_FILES=$(printf '%s' "$CHANGED_FILES" | sed '/^$/d' | sort -u)
 [[ -z "$CHANGED_FILES" ]] && exit 0
 
 FINDINGS=""
@@ -232,7 +263,8 @@ while IFS= read -r file; do
 
   # Lines this file's diff adds, stripped of the leading '+'. The [^+]
   # excludes '+++ b/path' file-header lines, which also start with '+'.
-  ADDED_LINES=$(git diff "$DIFF_REF" -- "$file" 2>/dev/null | grep -E '^\+[^+]' | sed 's/^+//')
+  ADDED_LINES=$(for ref in "${DIFF_REFS[@]}"; do git diff "$ref" -- "$file" 2>/dev/null; done \
+    | grep -E '^\+[^+]' | sed 's/^+//')
   [[ -z "$ADDED_LINES" ]] && continue
 
   while IFS= read -r line; do

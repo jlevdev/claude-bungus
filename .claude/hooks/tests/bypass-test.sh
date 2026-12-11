@@ -577,6 +577,13 @@ scd_a_case "-F - heredoc with a real pathspec on the commit line is caught" \
   block "git commit -F - <<'EOF' f.py
 some message
 EOF" unstaged
+scd_a_case "a second commit with a pathspec after a -F heredoc is caught [CodeRabbit review of PR #17]" \
+  block "git commit -F - <<'EOF'
+first
+EOF
+git commit f.py -F - <<'EOF'
+second
+EOF" unstaged
 
 section "scan-commit-diff.sh -- repo with no commits yet (no HEAD) [downstream bug report, 2026-12-10]"
 # The -a/pathspec fallback diffs against HEAD, which doesn't exist before
@@ -584,13 +591,14 @@ section "scan-commit-diff.sh -- repo with no commits yet (no HEAD) [downstream b
 # Now it diffs against the empty tree. The dangerous-content cases prove
 # that fallback still scans, rather than quietly finding nothing.
 scd_unborn_case() {
-  local desc="$1" expected="$2" command="$3" content="$4"
+  local desc="$1" expected="$2" command="$3" content="$4" worktree="${5:-}"
   TOTAL=$((TOTAL + 1))
   local d code
   d=$(mktemp -d)
   git -C "$d" init -q
   printf '%s\n' "$content" > "$d/a.py"
   git -C "$d" add a.py >/dev/null 2>&1
+  [[ -n "$worktree" ]] && printf '%s\n' "$worktree" > "$d/a.py"
   echo "$(bash_input "$command")" \
     | CLAUDE_PROJECT_DIR="$d" "$HOOKS_DIR/$H" >/dev/null 2>&1
   code=$?
@@ -613,6 +621,12 @@ scd_unborn_case "first commit, -a, dangerous staged file is still blocked" \
   block 'git commit -a -m "x"' 'x = eval(user_input)'
 scd_unborn_case "first commit, pathspec, dangerous staged file is still blocked" \
   block 'git commit -m "x" a.py' 'x = eval(user_input)'
+# The fallback diff reads the working tree; git commits the index. An
+# unrecognised flag triggers the fallback without changing what's committed,
+# so a dangerous staged line hidden behind a safe working-tree edit must
+# still be caught. [CodeRabbit review of PR #17]
+scd_unborn_case "first commit, fallback flag, dangerous staged line behind a safe working-tree edit is blocked" \
+  block 'git commit --allow-empty -m init' 'x = eval(user_input)' 'safe = 1'
 
 # =========================================================================
 section "scan-fetched-content-for-injection.sh"
