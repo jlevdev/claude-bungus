@@ -148,8 +148,9 @@ _is_exempt_file() {
 # whenever -a is present, so what's about to actually be committed is what
 # gets checked, not just what happens to already be staged.
 DIFF_REF="--cached"
+WIDENED_BY=""
 if echo "$COMMAND" | grep -qE -- '(^|[[:space:]])-a[a-zA-Z]*([[:space:]]|$)|--all\b'; then
-  DIFF_REF="HEAD"
+  DIFF_REF="HEAD"; WIDENED_BY="all"
 fi
 
 # `git commit <pathspec>` (e.g. `git commit f.py`) has the same effect as
@@ -181,36 +182,19 @@ if [[ "$DIFF_REF" == "--cached" ]]; then
     LAST_LINE=$(echo "$COMMAND" | tail -n 1)
     TRAILING=$(echo "$LAST_LINE" | sed -E "s/^[[:space:]]*\\)[\"']?//")
     if echo "$TRAILING" | grep -qE '[^[:space:]]'; then
-      DIFF_REF="HEAD"
+      DIFF_REF="HEAD"; WIDENED_BY="guess"
     fi
   else
     # A message read from a file (-F <file>, --file=<file>) is a flag value,
-    # not a pathspec. `-F - <<'EOF'` feeds the message on stdin: drop each
-    # heredoc operator and its body (up to the closing delimiter line), and
-    # keep every other line. Only the body is dropped, not what follows it:
-    # a later command in the same call (`... EOF` then `git commit f.py -F -
-    # <<'EOF'`) still leaves its pathspec behind. Keeping only the first
-    # commit line missed exactly that, found via CodeRabbit's review of
-    # PR #17, 2026-12-10. A pathspec on the operator's own line (`git
-    # commit -F - <<'EOF' f.py`) is still caught too.
-    PATHSPEC_TEXT="$COMMAND"
-    if echo "$COMMAND" | grep -qE -- '(-F|--file)([[:space:]]|=).*<<'; then
-      PATHSPEC_TEXT=$(printf '%s\n' "$COMMAND" | awk -v sq="'" '
-        BEGIN { op = "<<-?[ \t]*[\"" sq "]?[A-Za-z0-9_]+[\"" sq "]?" }
-        delim != "" {
-          line = $0; gsub(/^[ \t]+|[ \t]+$/, "", line)
-          if (line == delim) delim = ""
-          next
-        }
-        match($0, op) {
-          delim = substr($0, RSTART, RLENGTH)
-          gsub("^<<-?[ \t]*|[\"" sq "]", "", delim)
-          $0 = substr($0, 1, RSTART - 1) substr($0, RSTART + RLENGTH)
-        }
-        { print }
-      ')
-    fi
-    STRIPPED=$(echo "$PATHSPEC_TEXT" | sed -E '
+    # not a pathspec. `-F - <<'EOF'` heredoc bodies are deliberately NOT
+    # stripped: telling a body apart from a later real command needs a shell
+    # parser. Two attempts at it (keep only the first commit line; skip lines
+    # up to the closing delimiter) each let a later `git commit f.py` in the
+    # same call go unscanned -- an indented or quoted fake delimiter was
+    # enough (CodeRabbit and Greptile reviews of PR #17, 2026-12-10). The
+    # body lines count as leftovers instead, so the scan widens, which is
+    # safe.
+    STRIPPED=$(echo "$COMMAND" | sed -E '
       s/^.*\bgit[[:space:]]+commit\b//;
       s/(-m|--message|-F|--file)[[:space:]]+"[^"]*"//g;
       s/(-m|--message|-F|--file)[[:space:]]+'"'"'[^'"'"']*'"'"'//g;
@@ -220,7 +204,7 @@ if [[ "$DIFF_REF" == "--cached" ]]; then
       s/(^|[[:space:]])--?(a|all|amend|no-edit|no-verify|verbose|v|quiet|q|signoff|s|edit|e)\b//g;
     ')
     if echo "$STRIPPED" | grep -qE '[^[:space:]]'; then
-      DIFF_REF="HEAD"
+      DIFF_REF="HEAD"; WIDENED_BY="guess"
     fi
   fi
 fi
@@ -256,17 +240,10 @@ done
 CHANGED_FILES=$(printf '%s' "$CHANGED_FILES" | sed '/^$/d' | sort -u)
 [[ -z "$CHANGED_FILES" ]] && exit 0
 
-FINDINGS=""
-while IFS= read -r file; do
-  [[ -z "$file" ]] && continue
-  _is_exempt_file "$file" && continue
-
-  # Lines this file's diff adds, stripped of the leading '+'. The [^+]
-  # excludes '+++ b/path' file-header lines, which also start with '+'.
-  ADDED_LINES=$(for ref in "${DIFF_REFS[@]}"; do git diff "$ref" -- "$file" 2>/dev/null; done \
-    | grep -E '^\+[^+]' | sed 's/^+//')
-  [[ -z "$ADDED_LINES" ]] && continue
-
+# Prints one finding block per pattern that matches $1 (lines of added
+# text) for file $2. Empty output means nothing matched.
+_match_patterns() {
+  local added="$1" file="$2" line pattern reason matches
   while IFS= read -r line; do
     [[ -z "$line" || "$line" == \#* ]] && continue
     pattern="${line%%:::*}"
@@ -274,20 +251,66 @@ while IFS= read -r file; do
     pattern="$(echo "$pattern" | sed 's/[[:space:]]*$//')"
     reason="$(echo "$reason" | sed 's/^[[:space:]]*//')"
     [[ -z "$pattern" ]] && continue
-
-    MATCHES=$(echo "$ADDED_LINES" | grep -nE -- "$pattern")
-    if [[ -n "$MATCHES" ]]; then
-      FINDINGS+=$'\n'"  - $file: pattern '$pattern' ($reason):"$'\n'
-      FINDINGS+="$(echo "$MATCHES" | sed 's/^/      /')"$'\n'
+    matches=$(echo "$added" | grep -nE -- "$pattern")
+    if [[ -n "$matches" ]]; then
+      printf '\n  - %s: pattern %s (%s):\n' "$file" "'$pattern'" "$reason"
+      echo "$matches" | sed 's/^/      /'
     fi
   done < "$PATTERNS_FILE"
+}
+
+# Lines a diff adds, stripped of the leading '+'. The [^+] excludes
+# '+++ b/path' file-header lines, which also start with '+'.
+_added_lines() {
+  git diff "$1" -- "$2" 2>/dev/null | grep -E '^\+[^+]' | sed 's/^+//'
+}
+
+# Staged findings always block: that content is in the commit. Findings
+# only in the wider diff block when -a/--all says the working tree is
+# being committed. When the scan widened only because leftover text
+# *might* be a pathspec (WIDENED_BY=guess), they warn instead: the guess
+# fires on far more than real pathspecs -- any line starting `git commit`
+# inside a heredoc or script, any -F heredoc message -- and blocking on it
+# stopped ordinary work over unrelated unstaged edits. The agent still
+# sees the warning. Changed at the user's request on PR #17, 2026-12-10.
+FINDINGS=""
+WARNINGS=""
+while IFS= read -r file; do
+  [[ -z "$file" ]] && continue
+  _is_exempt_file "$file" && continue
+
+  STAGED_ADDED=$(_added_lines --cached "$file")
+  [[ -n "$STAGED_ADDED" ]] && FINDINGS+=$(_match_patterns "$STAGED_ADDED" "$file")
+
+  [[ "$DIFF_REF" == "--cached" ]] && continue
+  WIDE_ADDED=$(_added_lines "$DIFF_REF" "$file")
+  # Lines already scanned as staged aren't reported twice.
+  if [[ -n "$STAGED_ADDED" && -n "$WIDE_ADDED" ]]; then
+    WIDE_ADDED=$(echo "$WIDE_ADDED" | grep -vxF -- "$STAGED_ADDED")
+  fi
+  [[ -z "$WIDE_ADDED" ]] && continue
+  if [[ "$WIDENED_BY" == "all" ]]; then
+    FINDINGS+=$(_match_patterns "$WIDE_ADDED" "$file")
+  else
+    WARNINGS+=$(_match_patterns "$WIDE_ADDED" "$file")
+  fi
 done <<< "$CHANGED_FILES"
 
-[[ -z "$FINDINGS" ]] && exit 0
+if [[ -n "$FINDINGS" ]]; then
+  {
+    echo "Blocked: the diff for this commit matches known-dangerous code patterns:"
+    echo "$FINDINGS"
+    echo
+    echo "Before retrying the commit: read the flagged lines in context, trace where the data comes from and where it goes, and decide whether this is genuinely exploitable (injection, IDOR, auth bypass, SSRF, hardcoded secret, etc.). Fix real issues, then retry. If this is a genuine false positive in a file that isn't already exempt, add it to _is_exempt_file() in scan-commit-diff.sh -- rewording the commit message will not change the outcome, since this hook only inspects the diff."
+  } >&2
+  exit 2
+fi
 
-{
-  echo "Blocked: the staged diff for this commit matches known-dangerous code patterns:"
-  echo "$FINDINGS"
-  echo "Before retrying the commit: read the flagged lines in context, trace where the data comes from and where it goes, and decide whether this is genuinely exploitable (injection, IDOR, auth bypass, SSRF, hardcoded secret, etc.). Fix real issues, then retry. If this is a genuine false positive in a file that isn't already exempt, add it to _is_exempt_file() in scan-commit-diff.sh -- rewording the commit message will not change the outcome, since this hook only inspects the diff."
-} >&2
-exit 2
+if [[ -n "$WARNINGS" ]]; then
+  MSG="scan-commit-diff.sh: this command may commit unstaged changes (it couldn't rule out a pathspec), and those unstaged changes match known-dangerous code patterns:
+$WARNINGS
+
+Allowed, not blocked. If this command does commit these files, check the flagged lines are safe; if the match came from unrelated text (a heredoc or script that mentions git commit), ignore this."
+  jq -n --arg ctx "$MSG" '{hookSpecificOutput: {hookEventName: "PreToolUse", additionalContext: $ctx}, systemMessage: $ctx}'
+fi
+exit 0
