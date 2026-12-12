@@ -341,7 +341,11 @@ _block_unscannable() {
 }
 while IFS= read -r seg; do
   seg=$(printf '%s' "$seg" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
-  printf '%s' "$seg" | grep -qE '(^|[^[:alnum:]_-])git([^[:alnum:]_-]|$)' || continue
+  # The leading cd was already followed above. `git` counts only as a
+  # command (`git <word>`, `git$...`), not as a path part (/home/git/x) or a
+  # word in quoted text ('ready for git'). Greptile review of PR #19.
+  [[ -n "$LEADING_CD" && "$seg" =~ ^cd[[:space:]] ]] && continue
+  printf '%s' "$seg" | grep -qE '(^|[^[:alnum:]_./-])git([[:space:]]+[-[:alpha:]]|\$)' || continue
   # `git -C <dir> add ...` with the commit's own -C dir is the same as a
   # plain add from that dir. A different -C stays unrecognised and blocks.
   if [[ -n "$COMMIT_C_DIR" && "$seg" == "git -C $COMMIT_C_DIR "* ]]; then

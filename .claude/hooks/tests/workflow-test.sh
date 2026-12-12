@@ -134,8 +134,11 @@ other_dev() { (cd "$OTHER" && git "$@" >/dev/null 2>&1) || { fail "  SETUP      
 TMP=$(mktemp -d)
 trap 'rm -r -f -- "$TMP"' EXIT
 git init -q --bare -b main "$TMP/origin.git"
-git clone -q "$TMP/origin.git" "$TMP/work" 2>/dev/null
-WORK="$TMP/work"
+# Under a folder named git/, as many people keep their repos: a path that
+# contains "git" must not be read as a git command.
+mkdir -p "$TMP/git"
+git clone -q "$TMP/origin.git" "$TMP/git/work" 2>/dev/null
+WORK="$TMP/git/work"
 for r in "$WORK"; do
   git -C "$r" config user.email "agent@example.com"; git -C "$r" config user.name "Agent"
 done
@@ -180,6 +183,8 @@ write src/more5.py 'VALUE = 7'
 run 'git config user.name Agent && git add -A && git commit -m "feat: more5"'
 write src/more6.py 'VALUE = 8'
 run "git add -A && git commit -F $TMP/msg.txt"
+write src/more8.py 'VALUE = 10'
+run "echo 'ready for git'; git add -A && git commit -m 'feat: more8'"
 write src/more7.py 'VALUE = 9'
 run 'git add -A && git commit -m "$(cat <<'"'"'EOF'"'"'
 docs: a heredoc message that talks about git
