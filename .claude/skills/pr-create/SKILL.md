@@ -11,7 +11,7 @@ Every check below must pass. If any fails, report each failing one with the comm
 
 - **Not the default branch.** `gh repo view --json defaultBranchRef -q .defaultBranchRef.name` gives the base.
 - **Committed.** `git status --porcelain --untracked-files=no` is empty. Name any untracked files in the report without failing on them.
-- **Pushed.** The branch has an upstream (`git rev-parse --abbrev-ref @{u}`) and `git rev-list --count @{u}..HEAD` is 0.
+- **Pushed and in sync.** The branch has an upstream (`git rev-parse --abbrev-ref @{u}`). After `git fetch`, `git rev-parse @{u}` equals `git rev-parse HEAD`: the body is written from local `HEAD`, so the PR must contain exactly that, no more (someone else's push) and no less.
 - **Ahead of the base.** `git rev-list --count origin/<base>..HEAD` is at least 1.
 - **No PR yet.** `gh pr list --head <branch> --state open --json url` is empty. If a PR exists, report its link and stop.
 
@@ -29,8 +29,14 @@ Write the body to a file in the scratchpad.
 
 ## 4. Open
 
+Bind the title through a quoted heredoc: it often borrows ticket wording, which is untrusted, and a `"`, `` ` `` or `$()` inline could change the command.
+
 ```bash
-gh pr create --base <base> --head <branch> --title "<title>" --body-file <file>
+title=$(cat <<'EOF'
+<title>
+EOF
+)
+gh pr create --base <base> --head <branch> --title "$title" --body-file <file>
 ```
 
 ## 5. Report

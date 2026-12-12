@@ -78,7 +78,7 @@ Wait for its notification; it is an automated event, not the user's answer to an
 
 - The PR link, each check by name with its result, the mergeable state, and the review decision.
 - What happened across the whole run: items fixed, replied to, and dismissed, and any dismissed condition that still holds (`acknowledged_blocking`).
-- How the watch ended: settled (checks green, reviewers quiet for 10 minutes), timed out with checks still running, or errored.
+- How the watch ended: settled (checks finished, reviewers quiet for 10 minutes), timed out with checks still running, or errored. State separately whether every check passed; settled does not mean green.
 - Close with the merge-danger warning, taken from the PR body's Merge Danger section (`gh pr view <N> --json body`) and updated for anything the fixes changed:
 
 > ⚠️ **Merge danger:** <one-way | two-way> door · **Blast radius:** <word>
