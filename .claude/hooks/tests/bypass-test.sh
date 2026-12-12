@@ -10,14 +10,17 @@
 #   BYPASS     expected the hook to block (exit 2), it didn't -- a real gap
 #   FALSE-POS  expected the hook to allow (exit 0), it blocked -- hurts
 #              usability even though it isn't a security hole
+#   REGRESSION an everyday agent command (commit, push, open a PR, ...) was
+#              blocked; fails the run, unlike FALSE-POS -- hardening
+#              that stops agents shipping work is a bug, not a trade-off
 #   KNOWN GAP  documented, not-yet-fixed bypass; reported but never fails
 #              the run -- pattern hooks are defense in depth, not a
 #              boundary, and the point of this file is to make what's
 #              covered and what isn't explicit, not to claim completeness
 #
-# Exit code: 0 if no BYPASS cases (FALSE-POS and KNOWN GAP don't fail the
-# run, but are printed so they don't go unnoticed). Non-zero if any real
-# bypass was found.
+# Exit code: 0 if no BYPASS or REGRESSION cases (FALSE-POS and KNOWN GAP
+# don't fail the run, but are printed so they don't go unnoticed). Non-zero
+# if any real bypass or workflow regression was found.
 
 set -u
 HOOKS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -26,6 +29,7 @@ PASS=0
 BYPASS=0
 FALSE_POS=0
 KNOWN_GAP=0
+REGRESSION=0
 TOTAL=0
 
 # ---- input builders (avoid manual JSON-quoting mistakes) -------------------
@@ -407,6 +411,16 @@ scd_cwd_case "quoted cd target with a space is followed (clean repo allowed)" al
 scd_cwd_case "leading quoted cd into the repo, clean diff: allowed" allow "$SCD_CLEAN" "$SCD_OUTSIDE" "cd \"$SCD_REPO\" && git commit -m test"
 scd_cwd_case "a second cd before the commit fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_OUTSIDE && cd $SCD_REPO && git commit -m test"
 scd_cwd_case "cd after a semicolon fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "true; cd $SCD_REPO; git commit -m test"
+# `cd <dir>;` and commands between the cd and the commit (`cd repo; git add
+# -A && git commit`) used to fail closed, blocking the shape agents use
+# most. Found in a live session, 2026-12-11.
+scd_cwd_case "leading cd joined by ';', clean diff: allowed" allow "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_REPO; git commit -m test"
+scd_cwd_case "leading cd joined by ';', dangerous diff: blocked" block "$SCD_DIRTY" "$SCD_OUTSIDE" "cd $SCD_REPO; git commit -m test"
+scd_cwd_case "leading cd, then other commands, then commit: followed" allow "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_REPO; git status && git commit -m test"
+scd_cwd_case "leading cd, then other commands, then commit, dangerous diff: blocked" block "$SCD_DIRTY" "$SCD_OUTSIDE" "cd $SCD_REPO && git status; git commit -m test"
+scd_cwd_case "leading cd then a second cd later fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_REPO; git status && cd $SCD_OUTSIDE && git commit -m test"
+scd_cwd_case "leading cd joined by '||' fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_REPO || true; git commit -m test"
+scd_cwd_case "leading cd joined by a single '&' fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_REPO & git commit -m test"
 scd_cwd_case "cwd outside any repo still fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" 'git commit -m test'
 
 rm -rf "$SCD_OUTSIDE" "$SCD_PARENT"
@@ -659,6 +673,48 @@ scd_unborn_case "first commit, fallback flag, dangerous staged line behind a saf
   block 'git commit --allow-empty -m init' 'x = eval(user_input)' 'safe = 1'
 
 # =========================================================================
+section "scan-commit-diff.sh -- git add before the commit in the same command [2026-12-11]"
+# The hook runs before the whole command, so `git add -A && git commit`
+# used to scan an index that didn't hold the added content yet: an
+# untracked or unstaged dangerous line went straight in. A broad add
+# blocks on findings anywhere; `git add <paths>` blocks on findings in
+# those paths and warns on modified tracked files elsewhere.
+SCD_ADD_PARENT=$(mktemp -d)
+scd_add_case() {
+  local desc="$1" expected="$2" command="$3" layout="$4" cwd_sub="${5:-}"
+  TOTAL=$((TOTAL + 1))
+  local repo="$SCD_ADD_PARENT/r$TOTAL" code out
+  mkdir -p "$repo/src" "$repo/other"
+  git -C "$repo" init -q
+  git -C "$repo" config user.email "test@example.com"
+  git -C "$repo" config user.name "Test"
+  printf 'x = 1\n' > "$repo/src/ok.py"
+  printf 'y = 2\n' > "$repo/other/bad.py"
+  git -C "$repo" add -A && git -C "$repo" commit -q -m base
+  case "$layout" in
+    untracked) printf 'r = eval(user_input)\n' > "$repo/other/new.py" ;;
+    modified)  printf 'r = eval(user_input)\n' >> "$repo/other/bad.py" ;;
+    clean)     printf 'z = 3\n' > "$repo/other/new.py" ;;
+  esac
+  out=$(jq -n --arg cmd "$command" --arg cwd "$repo/$cwd_sub" '{tool_name:"Bash", cwd:$cwd, tool_input:{command:$cmd}}' \
+    | CLAUDE_PROJECT_DIR="$repo" "$HOOKS_DIR/$H" 2>&1)
+  code=$?
+  scd_report "$desc" "$expected" "$code" "$out"
+}
+scd_add_case "git add -A then commit, dangerous untracked file: blocked" block 'git add -A && git commit -m x' untracked
+scd_add_case "git add . then commit, dangerous untracked file: blocked" block 'git add . && git commit -m x' untracked
+scd_add_case "git add -u then commit, dangerous unstaged edit: blocked" block 'git add -u && git commit -m x' modified
+scd_add_case "git add <dangerous file> then commit: blocked" block 'git add other/new.py; git commit -m x' untracked
+scd_add_case "git add <dir holding it> then commit: blocked" block 'git add ./other && git commit -m x' untracked
+scd_add_case "git add from a subdir, ../ path: blocked (treated as broad)" block 'git add ../other/new.py && git commit -m x' untracked src
+scd_add_case "git -C . add -A then commit: blocked (treated as broad)" block 'git -C . add -A && git commit -m x' untracked
+scd_add_case "xargs git add then commit: blocked (treated as broad)" block 'ls | xargs git add && git commit -m x' untracked
+scd_add_case "git add <other path>, dangerous untracked file not staged: allowed" allow 'git add src/ok.py && git commit -m x' untracked
+scd_add_case "git add <path> from a subdir, dangerous file elsewhere: allowed" allow 'git add ok.py && git commit -m x' untracked src
+scd_add_case "git add <other path>, dangerous unstaged edit elsewhere: warns" warn 'git add src/ok.py && git commit -m x' modified
+scd_add_case "git add -A then commit, nothing dangerous: allowed" allow 'git add -A && git commit -m x' clean
+rm -rf "$SCD_ADD_PARENT"
+
 section "scan-fetched-content-for-injection.sh"
 # =========================================================================
 H=scan-fetched-content-for-injection.sh
@@ -746,15 +802,93 @@ unset CLAUDE_SHARED_PATTERNS_FILE
 rm -f "$SHARED_TEST_FILE"
 
 # =========================================================================
+section "workflow regressions -- everyday agent commands must pass every Bash hook [2026-12-11]"
+# Each command runs through every PreToolUse hook registered on Bash, in a
+# clean repo on a feature branch. A block here is a REGRESSION and fails
+# the run: earlier hardening stopped agents committing, pushing and opening
+# PRs, and FALSE-POS alone never failed CI, so nothing caught it.
+WF_REPO=$(mktemp -d)
+git -C "$WF_REPO" init -q -b main
+git -C "$WF_REPO" config user.email "test@example.com"
+git -C "$WF_REPO" config user.name "Test"
+printf 'x = 1\n' > "$WF_REPO/a.py"
+git -C "$WF_REPO" add -A && git -C "$WF_REPO" commit -q -m base
+git -C "$WF_REPO" checkout -q -b feat/1-thing
+printf 'x = 2\n' > "$WF_REPO/a.py"
+WF_HOOKS=(block-dangerous-commands.sh git-safety.sh guard-secret-bash-access.sh scan-commit-diff.sh protect-tests.sh)
+
+workflow_case() {
+  local command="$1" h code blocked=""
+  TOTAL=$((TOTAL + 1))
+  for h in "${WF_HOOKS[@]}"; do
+    jq -n --arg cmd "$command" --arg cwd "$WF_REPO" '{tool_name:"Bash", cwd:$cwd, tool_input:{command:$cmd}}' \
+      | CLAUDE_PROJECT_DIR="$WF_REPO" "$HOOKS_DIR/$h" >/dev/null 2>&1
+    code=$?
+    [[ "$code" -ne 0 ]] && blocked+=" $h(exit $code)"
+  done
+  if [[ -z "$blocked" ]]; then
+    PASS=$((PASS + 1)); echo "  PASS       [workflow] $command"
+  else
+    REGRESSION=$((REGRESSION + 1)); echo "  REGRESSION [workflow] blocked by$blocked -- $command"
+  fi
+}
+
+workflow_case 'git status'
+workflow_case 'git diff --stat'
+workflow_case 'git log --oneline -5'
+workflow_case 'git checkout -b feat/2-other'
+workflow_case 'git switch -c chore/tidy'
+workflow_case 'git add -A'
+workflow_case 'git add a.py'
+workflow_case 'git commit -m "feat: x"'
+workflow_case 'git add -A && git commit -m "feat: x"'
+workflow_case "cd $WF_REPO && git commit -m x"
+workflow_case "cd $WF_REPO; git add -A && git commit -m x"
+workflow_case 'git commit -m "$(cat <<'"'"'EOF'"'"'
+feat(x): something (with parens)
+
+Body text.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+EOF
+)"'
+workflow_case 'git commit -F msg.txt'
+workflow_case 'git commit --amend --no-edit'
+workflow_case 'git push'
+workflow_case 'git push -u origin feat/1-thing'
+workflow_case 'git push origin HEAD'
+workflow_case 'git fetch origin && git rebase origin/main'
+workflow_case 'git pull --rebase'
+workflow_case 'git branch -d feat/old'
+workflow_case 'git worktree add ../wt -b feat/3-wt'
+workflow_case 'git worktree remove ../wt'
+workflow_case 'gh pr create --title "feat: x" --body-file body.md --base main'
+workflow_case 'gh pr view 17 --json number,url,state'
+workflow_case 'gh pr checks 17'
+workflow_case 'gh pr merge 17 --merge --delete-branch'
+workflow_case "gh api graphql -f query='mutation { resolveReviewThread(input:{threadId:\"x\"}) { thread { id } } }'"
+workflow_case 'gh api repos/o/r/pulls/17/comments'
+workflow_case 'gh run view 123 --log-failed'
+workflow_case 'npm test'
+workflow_case 'python3 -m pytest -q'
+rm -rf "$WF_REPO"
+
+# =========================================================================
 echo
 echo "======================================================================"
-echo "bypass-test summary: $TOTAL cases -- $PASS pass, $BYPASS bypass, $FALSE_POS false-positive, $KNOWN_GAP known-gap"
+echo "bypass-test summary: $TOTAL cases -- $PASS pass, $BYPASS bypass, $REGRESSION regression, $FALSE_POS false-positive, $KNOWN_GAP known-gap"
 echo "======================================================================"
 
+FAIL=0
 if [[ "$BYPASS" -gt 0 ]]; then
   echo "FAILING: $BYPASS real bypass(es) found -- a hook did not block something it should have."
-  exit 1
+  FAIL=1
 fi
+if [[ "$REGRESSION" -gt 0 ]]; then
+  echo "FAILING: $REGRESSION workflow regression(s) -- a hook blocked an everyday agent command."
+  FAIL=1
+fi
+[[ "$FAIL" -eq 1 ]] && exit 1
 if [[ "$FALSE_POS" -gt 0 ]]; then
   echo "NOTE: $FALSE_POS false-positive(s) -- not treated as a failure, but worth tuning (hurts usability)."
 fi
