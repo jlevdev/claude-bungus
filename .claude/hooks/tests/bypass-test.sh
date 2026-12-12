@@ -637,21 +637,23 @@ scd_a_case "-F - with a heredoc message widens the scan to unstaged content" \
   warn "git commit -q -F - <<'EOF'
 chore: something (with parens) and more words
 EOF" unstaged
+# Since PR #19 an earlier `git commit` in the same command counts as
+# staging from disk, so these multi-commit shapes block rather than warn.
 scd_a_case "an indented fake closing delimiter can't hide (flagged) a later pathspec commit [Greptile review of PR #17]" \
-  warn "git commit -F - <<'EOF'
+  block "git commit -F - <<'EOF'
  EOF
 git commit -F - <<'HIDE'
 EOF
 git commit f.py -F msg.txt" unstaged
 scd_a_case "a quoted fake heredoc operator can't hide (flagged) a later pathspec commit [Greptile review of PR #17]" \
-  warn "git commit -F \"<<'EOF'\"
+  block "git commit -F \"<<'EOF'\"
 git commit f.py -m wip" unstaged
 scd_a_case "-F - heredoc with a real pathspec on the commit line is flagged" \
   warn "git commit -F - <<'EOF' f.py
 some message
 EOF" unstaged
 scd_a_case "a second commit with a pathspec after a -F heredoc is flagged [CodeRabbit review of PR #17]" \
-  warn "git commit -F - <<'EOF'
+  block "git commit -F - <<'EOF'
 first
 EOF
 git commit f.py -F - <<'EOF'
@@ -773,6 +775,28 @@ SCD_GR_CLEAN="$SCD_ADD_PARENT/clean"
 mkdir -p "$SCD_GR_CLEAN" && git -C "$SCD_GR_CLEAN" init -q
 git -C "$SCD_GR" add -A
 scd_gr_case "quoted 'git commit' text before a real cd: fails closed" block "echo 'git commit'; cd $SCD_GR && git commit -m x" "$SCD_GR_CLEAN"
+# Allowlist: any git use before the commit that isn't read-only counts as
+# staging everything. Greptile re-review of PR #19, 2026-12-12.
+scd_gr_repo
+printf 'r = eval(user_input)\n' > "$SCD_GR/new.py"
+scd_gr_case "git update-index --add before the commit: blocked" block 'git update-index --add new.py && git commit -m x'
+scd_gr_case "git\$IFS add before the commit: blocked" block 'git$IFS add -A && git commit -m x'
+scd_gr_case "git apply --cached before the commit: blocked" block 'git apply --cached p.diff && git commit -m x'
+scd_gr_case "an add after an earlier commit in the same command: blocked" block 'git commit -m first; git add -A && git commit -m second'
+scd_gr_case "read-only git status before the commit stays narrow: allowed" allow 'git status && git commit -m x'
+scd_gr_case "read-only git diff --stat before the commit stays narrow: allowed" allow 'git diff --stat; git commit -m x'
+scd_gr_case "read-only command hiding a substitution is not trusted: blocked" block 'git status $(git add -A) && git commit -m x'
+git -C "$SCD_GR" add new.py && git -C "$SCD_GR" commit -q -m tracked
+printf 'r = 1\n' > "$SCD_GR/new.py"
+git -C "$SCD_GR" stash -q
+scd_gr_case "git stash pop before the commit: blocked" block 'git stash pop && git commit -am x'
+scd_gr_repo
+scd_gr_case "git apply on a clean tree still blocks (patch content is unscannable)" block 'git apply --cached p.diff && git commit -m x'
+scd_gr_case "git stash pop on a clean tree still blocks" block 'git stash pop && git commit -m x'
+printf 'x = 1\n' > "$SCD_GR/ok.py"
+scd_gr_case "new branch at HEAD, then add and commit, clean: allowed" allow 'git checkout -b feat/9-x && git add -A && git commit -m x'
+scd_gr_case "switch -c at HEAD, then add and commit, clean: allowed" allow 'git switch -c feat/9-y && git add ok.py && git commit -m x'
+scd_gr_case "checkout of another ref's file before the commit: blocked" block 'git checkout main -- ok.py && git commit -m x'
 rm -rf "$SCD_ADD_PARENT"
 
 section "scan-fetched-content-for-injection.sh"
@@ -914,6 +938,8 @@ workflow_case 'git add -A'
 workflow_case 'git add a.py'
 workflow_case 'git commit -m "feat: x"'
 workflow_case 'git add -A && git commit -m "feat: x"'
+workflow_case 'git checkout -b feat/4-new && git add -A && git commit -m "feat: x"'
+workflow_case 'git status && git diff --stat && git commit -am "fix: x"'
 workflow_case "cd $WF_REPO && git commit -m x"
 workflow_case "cd $WF_REPO; git add -A && git commit -m x"
 workflow_case 'git commit -m "$(cat <<'"'"'EOF'"'"'

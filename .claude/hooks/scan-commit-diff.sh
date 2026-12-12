@@ -226,18 +226,6 @@ if [[ "$DIFF_REF" == "--cached" ]]; then
   fi
 fi
 
-# Staging in the same command (`git add -A && git commit -m x`) runs after
-# this hook, so at scan time the content it will stage is still unstaged or
-# untracked, and a --cached scan sees none of it. This let an unstaged
-# dangerous line through in the shape agents use most. Found while
-# adding the workflow regression tests, 2026-12-11.
-#
-# Every command before the commit that mentions git and add/stage counts.
-# Only the plain shape `git add <paths>` is read for its paths: findings in
-# those paths block, findings elsewhere warn. Anything broader or harder to
-# read (-A, -u, ., globs, quotes, -C, xargs, a subshell) is treated as
-# staging everything, so findings anywhere in the working tree or in
-# untracked files block.
 # Runs `git <args> -z` and prints the names one per line, unquoted. Git's
 # default output quotes non-ASCII names ("caf\303\251.py"), which the scan
 # then failed to open, skipping the file (Greptile review of PR #19). A name
@@ -255,16 +243,58 @@ _names_failed() {
   exit 2
 }
 
+# Staging in the same command (`git add -A && git commit -m x`) runs after
+# this hook, so at scan time the content it will stage is still unstaged or
+# untracked, and a --cached scan sees none of it. This let an unstaged
+# dangerous line through in the shape agents use most. Found while
+# adding the workflow regression tests, 2026-12-11.
+#
+# An allowlist, not a denylist. Every command before the commit that
+# mentions git falls into one of four groups:
+#   - read-only, with no $ or backtick (status, diff, log, show, fetch,
+#     rev-parse, remote, ls-files, branch listing), or creating a branch at
+#     HEAD (`checkout -b <name>`, `switch -c <name>`): ignored;
+#   - the plain shape `git add <paths>`, read for its paths: findings in
+#     those paths block, findings elsewhere warn;
+#   - staging content that is already on disk (add/stage in any other
+#     shape, rm, mv, update-index, an earlier commit): treated as staging
+#     everything, so findings anywhere in the working tree or in untracked
+#     files block;
+#   - anything else (apply, stash, merge, pull, checkout <ref> -- file,
+#     restore, reset, cherry-pick, git -C, git$IFS, xargs, a subshell):
+#     blocked outright. These can bring in content that isn't on disk yet,
+#     which no scan made now can see.
+# Switched from recognising only add/stage after Greptile's review of PR
+# #19 found update-index, apply --cached and git$IFS add went unscanned,
+# 2026-12-12.
 STAGE_MODE=""
 STAGE_FORCE=""
 STAGE_PATHS=()
 ADD_PREFIX=$(git -C "$BASE_DIR" rev-parse --show-prefix 2>/dev/null)
+_read_only_git() {
+  [[ "$1" == *'$'* || "$1" == *'`'* ]] && return 1
+  [[ "$1" =~ ^git[[:space:]]+(status|diff|log|show|fetch|rev-parse|remote|ls-files)([[:space:]]|$) ]] && return 0
+  [[ "$1" =~ ^git[[:space:]]+branch([[:space:]]+(--list|-a|-r|-v|-vv|--show-current|--all|--remotes))*$ ]] && return 0
+  [[ "$1" =~ ^git[[:space:]]+(checkout[[:space:]]+-b|switch[[:space:]]+-c)[[:space:]]+[A-Za-z0-9._/-]+$ ]] && return 0
+  return 1
+}
+_stages_from_disk() {
+  [[ "$1" =~ ^git[[:space:]]+(add|stage|rm|mv|update-index|commit)([[:space:]]|$) ]]
+}
+_block_unscannable() {
+  echo "Blocked: can't verify this commit is safe -- '$1' runs before the commit in the same command and can bring in content this hook can't scan yet. Run it as its own command first, then commit." >&2
+  exit 2
+}
 while IFS= read -r seg; do
   seg=$(printf '%s' "$seg" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
-  printf '%s' "$seg" | grep -qE '(^|[^[:alnum:]_-])git([[:space:]].*)?[[:space:]](add|stage)([[:space:]]|$)' || continue
-  # -f/--force stages ignored files too (Greptile review of PR #19). Looked
-  # for in every add shape, readable or not.
-  printf '%s' "$seg" | grep -qE '(^|[[:space:]])(--force|-[a-zA-Z]*f[a-zA-Z]*)([[:space:]]|$)' && STAGE_FORCE=1
+  printf '%s' "$seg" | grep -qE '(^|[^[:alnum:]_-])git([^[:alnum:]_-]|$)' || continue
+  _read_only_git "$seg" && continue
+  # -f/--force stages ignored files too, and update-index never consults
+  # .gitignore (Greptile review of PR #19).
+  if printf '%s' "$seg" | grep -qE '(add|stage)[^;&|]*(^|[[:space:]])(--force|-[a-zA-Z]*f[a-zA-Z]*)([[:space:]]|$)|update-index'; then
+    STAGE_FORCE=1
+  fi
+  _stages_from_disk "$seg" || _block_unscannable "$seg"
   if [[ ! "$seg" =~ ^git[[:space:]]+(add|stage)([[:space:]]|$) ]]; then
     STAGE_MODE="broad"; continue
   fi
