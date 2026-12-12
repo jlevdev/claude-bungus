@@ -75,15 +75,18 @@ INPUT=$(cat)
 # "if" alone -- which would mean this hook, and its per-call latency, runs
 # on literally every Bash command in every session using this template --
 # this is the real gate: WebFetch/WebSearch are always in scope, Bash is
-# only in scope for the exact gh subcommands pr-review/pr-watch use to pull
-# PR/issue content. Keep the "if" conditions in settings.json regardless;
+# only in scope for the exact gh subcommands pr-create/pr-watch use to pull
+# PR/issue content, CI check output and logs (gh pr checks, gh run view)
+# and ticket bodies (gh issue view) included: all of it can be written by
+# someone outside the project. CI logs and issues added after Greptile's
+# review of PR #18, 2026-12-11. Keep the "if" conditions in settings.json regardless;
 # if they do filter at dispatch time on some Claude Code version, that's a
 # free perf win (skips spawning this process at all) on top of this check.
 TOOL_NAME=$(jq -r '.tool_name // empty' <<< "$INPUT" 2>/dev/null)
 if [[ "$TOOL_NAME" == "Bash" ]]; then
   CMD=$(jq -r '.tool_input.command // empty' <<< "$INPUT" 2>/dev/null)
   case "$CMD" in
-    *"gh pr view"*|*"gh pr diff"*|*"gh api "*) ;;
+    *"gh pr view"*|*"gh pr diff"*|*"gh api "*|*"gh pr checks"*|*"gh run view"*|*"gh issue view"*) ;;
     *) exit 0 ;;
   esac
 fi

@@ -1,20 +1,12 @@
 {
   "name": "bg",
   "displayName": "claude-bungus",
-  "version": "2.0.1",
-  "description": "Matt Pocock's engineering skills (grill → spec → tickets → TDD → review) on plain GitHub issues, plus security hooks, PR review/watch, and reviewer subagents.",
+  "version": "3.0.0",
+  "description": "Matt Pocock's engineering skills (grill → spec → tickets → TDD → review) on plain GitHub issues, plus security hooks and PR create/watch skills.",
   "author": {
     "name": "James LeVasseur"
   },
   "repository": "https://github.com/jlevdev/claude-bungus",
   "skills": "./.claude/skills/",
-  "agents": [
-    "./.claude/agents/convention-reviewer.md",
-    "./.claude/agents/pr-correctness-reviewer.md",
-    "./.claude/agents/silent-failure-hunter.md",
-    "./.claude/agents/test-coverage-reviewer.md",
-    "./.claude/agents/ticket-reviewer.md"
-  ],
-  "commands": ["./.claude/commands/"],
   "hooks": "./.claude/hooks/hooks.json"
 }
