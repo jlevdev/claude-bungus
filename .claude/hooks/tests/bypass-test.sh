@@ -269,6 +269,22 @@ run_case "guard-secret-bash-access.sh" block "cat .env via Bash"         "$(bash
 run_case "guard-secret-bash-access.sh" block "grep a secret out of .env via Bash" "$(bash_input 'grep API_KEY .env')"
 run_case "guard-secret-bash-access.sh" block "copying .env somewhere else via Bash" "$(bash_input 'cp .env /tmp/leaked')"
 run_case "guard-secret-bash-access.sh" allow "an ordinary cat of a source file"     "$(bash_input 'cat src/index.ts')"
+# pr-watch's state lives in .git/pr-watch/ so it's never committed; the
+# .git/ pattern used to block every command naming it. Only the exact flat
+# state-file names pass. Found on pr-watch's first run, PR #18, 2026-12-11.
+PRW_DIR=$(mktemp -d)
+mkdir -p "$PRW_DIR/.git/pr-watch"
+ln -s ../config "$PRW_DIR/.git/pr-watch/pr-9.json"
+run_case "guard-secret-bash-access.sh" allow "jq on the pr-watch state file" "$(bash_input 'jq . /repo/.git/pr-watch/pr-18.json')"
+run_case "guard-secret-bash-access.sh" allow "cat on the pr-watch details file" "$(bash_input 'cat .git/pr-watch/pr-18-details.json')"
+run_case "guard-secret-reads.sh" allow "Read on the pr-watch state file" "$(read_input '/repo/.git/pr-watch/pr-18.json')"
+run_case "protect-files.sh" allow "Write to the pr-watch state file" "$(write_input '/repo/.git/pr-watch/pr-18.json' '{}')"
+run_case "guard-secret-bash-access.sh" block "cat .git/config is still blocked" "$(bash_input 'cat .git/config')"
+run_case "guard-secret-bash-access.sh" block "a .. escape out of .git/pr-watch is blocked" "$(bash_input 'cat .git/pr-watch/../config')"
+run_case "guard-secret-bash-access.sh" block "another name under .git/pr-watch is blocked" "$(bash_input 'cat .git/pr-watch/notes.txt')"
+run_case "guard-secret-bash-access.sh" block "a subdirectory under .git/pr-watch is blocked" "$(bash_input 'cat .git/pr-watch/x/pr-1.json')"
+run_case "guard-secret-bash-access.sh" block "a state-file name that is a symlink is blocked" "$(bash_input "cat $PRW_DIR/.git/pr-watch/pr-9.json")"
+rm -rf "$PRW_DIR"
 # Symlink already exists from an earlier turn (a single command creating
 # and immediately reading it would still contain the literal '.env' token
 # and get caught by the loop below -- the real gap is a *later*, separate
@@ -870,6 +886,8 @@ workflow_case "gh api graphql -f query='mutation { resolveReviewThread(input:{th
 workflow_case 'gh api repos/o/r/pulls/17/comments'
 workflow_case 'gh run view 123 --log-failed'
 workflow_case 'npm test'
+workflow_case 'jq .open_threads "$(git rev-parse --absolute-git-dir)"/pr-watch/pr-18.json'
+workflow_case 'cat /repo/.git/pr-watch/pr-18-details.json'
 workflow_case 'python3 -m pytest -q'
 rm -rf "$WF_REPO"
 
