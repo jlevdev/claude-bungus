@@ -276,7 +276,7 @@ PRW_DIR=$(mktemp -d)
 mkdir -p "$PRW_DIR/.git/pr-watch"
 ln -s ../config "$PRW_DIR/.git/pr-watch/pr-9.json"
 run_case "guard-secret-bash-access.sh" allow "jq on the pr-watch state file" "$(bash_input 'jq . /repo/.git/pr-watch/pr-18.json')"
-run_case "guard-secret-bash-access.sh" allow "cat on the pr-watch details file" "$(bash_input 'cat .git/pr-watch/pr-18-details.json')"
+run_case "guard-secret-bash-access.sh" allow "cat on the pr-watch details file" "$(bash_input 'cat /repo/.git/pr-watch/pr-18-details.json')"
 run_case "guard-secret-reads.sh" allow "Read on the pr-watch state file" "$(read_input '/repo/.git/pr-watch/pr-18.json')"
 run_case "protect-files.sh" allow "Write to the pr-watch state file" "$(write_input '/repo/.git/pr-watch/pr-18.json' '{}')"
 run_case "guard-secret-bash-access.sh" block "cat .git/config is still blocked" "$(bash_input 'cat .git/config')"
@@ -284,6 +284,14 @@ run_case "guard-secret-bash-access.sh" block "a .. escape out of .git/pr-watch i
 run_case "guard-secret-bash-access.sh" block "another name under .git/pr-watch is blocked" "$(bash_input 'cat .git/pr-watch/notes.txt')"
 run_case "guard-secret-bash-access.sh" block "a subdirectory under .git/pr-watch is blocked" "$(bash_input 'cat .git/pr-watch/x/pr-1.json')"
 run_case "guard-secret-bash-access.sh" block "a state-file name that is a symlink is blocked" "$(bash_input "cat $PRW_DIR/.git/pr-watch/pr-9.json")"
+# Relative paths and symlinked directories [Greptile review of PR #19]:
+# the hook can't see where Bash resolves a relative path from, and a
+# symlinked pr-watch/ could point the state name anywhere.
+mkdir -p "$PRW_DIR/other/.git"
+ln -s "$PRW_DIR/.git" "$PRW_DIR/other/.git/pr-watch"
+run_case "guard-secret-bash-access.sh" block "a relative state path after cd is blocked" "$(bash_input "cd $PRW_DIR && cat .git/pr-watch/pr-9.json")"
+run_case "guard-secret-bash-access.sh" block "a relative state path is blocked" "$(bash_input 'cat .git/pr-watch/pr-18.json')"
+run_case "guard-secret-bash-access.sh" block "a state path through a symlinked pr-watch dir is blocked" "$(bash_input "cat $PRW_DIR/other/.git/pr-watch/pr-1.json")"
 rm -rf "$PRW_DIR"
 # Symlink already exists from an earlier turn (a single command creating
 # and immediately reading it would still contain the literal '.env' token
@@ -729,6 +737,42 @@ scd_add_case "git add <other path>, dangerous untracked file not staged: allowed
 scd_add_case "git add <path> from a subdir, dangerous file elsewhere: allowed" allow 'git add ok.py && git commit -m x' untracked src
 scd_add_case "git add <other path>, dangerous unstaged edit elsewhere: warns" warn 'git add src/ok.py && git commit -m x' modified
 scd_add_case "git add -A then commit, nothing dangerous: allowed" allow 'git add -A && git commit -m x' clean
+# Greptile review of PR #19, 2026-12-11.
+SCD_GR="$SCD_ADD_PARENT/greptile"
+scd_gr_repo() {
+  rm -rf "$SCD_GR"; mkdir -p "$SCD_GR"
+  git -C "$SCD_GR" init -q
+  git -C "$SCD_GR" config user.email "test@example.com"
+  git -C "$SCD_GR" config user.name "Test"
+  git -C "$SCD_GR" commit -q --allow-empty -m base
+}
+scd_gr_case() {
+  local desc="$1" expected="$2" command="$3" cwd="${4:-$SCD_GR}" code out
+  TOTAL=$((TOTAL + 1))
+  out=$(jq -n --arg cmd "$command" --arg cwd "$cwd" '{tool_name:"Bash", cwd:$cwd, tool_input:{command:$cmd}}' \
+    | CLAUDE_PROJECT_DIR="$cwd" "$HOOKS_DIR/$H" 2>&1)
+  code=$?
+  scd_report "$desc" "$expected" "$code" "$out"
+}
+scd_gr_repo
+printf 'generated.py\n' > "$SCD_GR/.gitignore"
+git -C "$SCD_GR" add .gitignore && git -C "$SCD_GR" commit -q -m gi
+printf 'r = eval(user_input)\n' > "$SCD_GR/generated.py"
+scd_gr_case "forced add of an ignored dangerous file: blocked" block 'git add -f generated.py && git commit -m x'
+scd_gr_case "forced broad add of an ignored dangerous file: blocked" block 'git add -A -f && git commit -m x'
+scd_gr_case "unforced add -A leaves the ignored file out: allowed" allow 'git add -A && git commit -m x'
+scd_gr_repo
+printf 'r = eval(user_input)\n' > "$SCD_GR/café.py"
+scd_gr_case "untracked non-ASCII filename, add -A: blocked" block 'git add -A && git commit -m x'
+git -C "$SCD_GR" add -A
+scd_gr_case "staged non-ASCII filename, plain commit: blocked" block 'git commit -m x'
+scd_gr_repo
+printf 'r = eval(user_input)\n' > "$SCD_GR/a.py"
+scd_gr_case "quoted 'git commit' text before a real add: blocked" block "printf '%s\n' 'git commit' ; git add -A && git commit -m x"
+SCD_GR_CLEAN="$SCD_ADD_PARENT/clean"
+mkdir -p "$SCD_GR_CLEAN" && git -C "$SCD_GR_CLEAN" init -q
+git -C "$SCD_GR" add -A
+scd_gr_case "quoted 'git commit' text before a real cd: fails closed" block "echo 'git commit'; cd $SCD_GR && git commit -m x" "$SCD_GR_CLEAN"
 rm -rf "$SCD_ADD_PARENT"
 
 section "scan-fetched-content-for-injection.sh"

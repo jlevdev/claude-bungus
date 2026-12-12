@@ -67,9 +67,16 @@ fi
 # Only that one leading cd is followed. Any further cd/pushd/popd before
 # the commit (a second cd, `cd a; cd b`, a subshell) could make this scan
 # one repo while the commit lands in another, so it fails closed instead.
+#
+# PRE_COMMIT is everything up to the LAST `git commit` in the command.
+# Cutting at the first one let quoted text (`printf 'git commit'; git add -A
+# && git commit`, `echo 'git commit'; cd /dirty && git commit`) end it
+# early, hiding the real add or cd. Greptile review of PR #19, 2026-12-11.
+# The cost: a message that itself contains "git commit" and the word "cd"
+# fails closed.
 BASE_DIR=$(echo "$INPUT" | jq -r '.cwd // empty')
 BASE_DIR="${BASE_DIR:-$CLAUDE_PROJECT_DIR}"
-PRE_COMMIT=$(echo "$INPUT" | jq -r '.tool_input.command // "" | (capture("^(?<pre>[\\s\\S]*?)\\bgit\\s+commit\\b") // {pre: ""}) | .pre')
+PRE_COMMIT=$(echo "$INPUT" | jq -r '.tool_input.command // "" | (capture("^(?<pre>[\\s\\S]*)\\bgit\\s+commit\\b") // {pre: ""}) | .pre')
 LEADING_CD=$(printf '%s' "$PRE_COMMIT" | jq -Rrs '(capture("^\\s*cd\\s+(\"(?<a>[^\"]*)\"|'"'"'(?<b>[^'"'"']*)'"'"'|(?<c>[^\\s;&|\"'"'"']+))\\s*(&&|;)") // {}) | .a // .b // .c // empty')
 # What runs between that cd and the commit; checked below for further cds.
 AFTER_CD=$(printf '%s' "$PRE_COMMIT" | jq -Rrs '(capture("^\\s*cd\\s+(\"[^\"]*\"|'"'"'[^'"'"']*'"'"'|[^\\s;&|\"'"'"']+)\\s*(&&|;)(?<rest>[\\s\\S]*)$") // {rest: ""}) | .rest')
@@ -231,12 +238,33 @@ fi
 # read (-A, -u, ., globs, quotes, -C, xargs, a subshell) is treated as
 # staging everything, so findings anywhere in the working tree or in
 # untracked files block.
+# Runs `git <args> -z` and prints the names one per line, unquoted. Git's
+# default output quotes non-ASCII names ("caf\303\251.py"), which the scan
+# then failed to open, skipping the file (Greptile review of PR #19). A name
+# containing a newline can't be carried one per line, so it fails closed.
+# Runs in a command substitution, so it returns non-zero and the caller
+# blocks via _names_failed.
+_git_names() {
+  local out
+  out=$(git -c core.quotePath=false "$@" -z 2>/dev/null | tr '\0' '\36'; exit "${PIPESTATUS[0]}") || return 1
+  [[ "$out" == *$'\n'* ]] && return 1
+  printf '%s' "$out" | tr '\36' '\n'
+}
+_names_failed() {
+  echo "Blocked: can't verify this commit is safe -- git couldn't list the files this commit may include, or a file name contains a newline, which this hook can't scan. Resolve that, then commit." >&2
+  exit 2
+}
+
 STAGE_MODE=""
+STAGE_FORCE=""
 STAGE_PATHS=()
 ADD_PREFIX=$(git -C "$BASE_DIR" rev-parse --show-prefix 2>/dev/null)
 while IFS= read -r seg; do
   seg=$(printf '%s' "$seg" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
   printf '%s' "$seg" | grep -qE '(^|[^[:alnum:]_-])git([[:space:]].*)?[[:space:]](add|stage)([[:space:]]|$)' || continue
+  # -f/--force stages ignored files too (Greptile review of PR #19). Looked
+  # for in every add shape, readable or not.
+  printf '%s' "$seg" | grep -qE '(^|[[:space:]])(--force|-[a-zA-Z]*f[a-zA-Z]*)([[:space:]]|$)' && STAGE_FORCE=1
   if [[ ! "$seg" =~ ^git[[:space:]]+(add|stage)([[:space:]]|$) ]]; then
     STAGE_MODE="broad"; continue
   fi
@@ -244,7 +272,7 @@ while IFS= read -r seg; do
   any_path=""
   for t in "${toks[@]:1}"; do
     case "$t" in
-      --|-v|--verbose|-N|--intent-to-add) continue ;;
+      --|-v|--verbose|-N|--intent-to-add|-f|--force) continue ;;
       -*) STAGE_MODE="broad"; continue ;;
     esac
     if [[ ! "$t" =~ ^[A-Za-z0-9_+@,=-][A-Za-z0-9._/+@,=-]*$ || "$t" == *..* ]]; then
@@ -266,7 +294,22 @@ UNTRACKED=""
 if [[ -n "$STAGE_MODE" ]]; then
   [[ "$DIFF_REF" == "--cached" ]] && DIFF_REF="HEAD"
   WIDENED_BY="${WIDENED_BY:-add}"
-  UNTRACKED=$(git ls-files --others --exclude-standard 2>/dev/null)
+  UNTRACKED=$(_git_names ls-files --others --exclude-standard) || _names_failed
+  if [[ -n "$STAGE_FORCE" ]]; then
+    # A forced add can stage ignored files. Scoped to the add's paths when
+    # it named them; a broad forced add lists every ignored file, so it
+    # fails closed past a size that would make the scan crawl.
+    if [[ "$STAGE_MODE" == "paths" ]]; then
+      IGNORED=$(_git_names ls-files --others --ignored --exclude-standard -- "${STAGE_PATHS[@]}") || _names_failed
+    else
+      IGNORED=$(_git_names ls-files --others --ignored --exclude-standard) || _names_failed
+    fi
+    if [[ $(printf '%s' "$IGNORED" | grep -c '') -gt 5000 ]]; then
+      echo "Blocked: can't verify this commit is safe -- a forced git add in the same command could stage more than 5000 ignored files, too many to scan. Run the add as its own command, check what it staged, then commit." >&2
+      exit 2
+    fi
+    [[ -n "$IGNORED" ]] && UNTRACKED+=$'\n'"$IGNORED"
+  fi
 fi
 
 # True when the pre-commit add will stage $1.
@@ -300,10 +343,10 @@ DIFF_REFS=("--cached")
 
 CHANGED_FILES=""
 for ref in "${DIFF_REFS[@]}"; do
-  REF_FILES=$(git diff "$ref" --name-only 2>&1)
+  REF_FILES=$(_git_names diff "$ref" --name-only)
   GIT_RC=$?
   if [[ "$GIT_RC" -ne 0 ]]; then
-    echo "Blocked: can't verify this commit is safe -- 'git diff $ref --name-only' failed (git said: $REF_FILES). Refusing to allow an unscanned commit; resolve the git error and retry." >&2
+    echo "Blocked: can't verify this commit is safe -- 'git diff $ref --name-only' failed ($(git diff "$ref" --name-only 2>&1 >/dev/null | head -c 300)), or a changed file's name contains a newline. Refusing to allow an unscanned commit; resolve that and retry." >&2
     exit 2
   fi
   CHANGED_FILES+="$REF_FILES"$'\n'
