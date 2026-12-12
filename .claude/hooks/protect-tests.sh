@@ -56,7 +56,7 @@ case "$TOOL_NAME" in
         # caught -- documented known gap, see tests/bypass-test.sh.
         clean=$(echo "$token" | sed -E "s/^['\"]+//; s/['\"]+\$//")
         if is_test_path "$clean"; then
-          echo "Blocked: '$COMMAND' deletes what looks like a test file ('$clean'). If it's genuinely obsolete, ask the user to confirm and remove it themselves." >&2
+          echo "Blocked: '$COMMAND' deletes what looks like a test file ('$clean'). If 'rm' only appears as text (a search pattern, a message), use the Grep tool or put the text in a file. If the test is genuinely obsolete, ask the user to confirm and remove it themselves." >&2
           exit 2
         fi
       done

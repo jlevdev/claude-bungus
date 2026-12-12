@@ -37,7 +37,7 @@ for token in $COMMAND; do
   [[ -z "$clean" ]] && continue
 
   if MATCHED_PATTERN=$(check_protected_path "$clean"); then
-    echo "Blocked: '$COMMAND' looks like it reads or moves '$clean' via Bash, which matches protected pattern '$MATCHED_PATTERN'. This is the same protection guard-secret-reads.sh applies to the Read tool, extended to cover Bash. If you need a specific value from this file, ask the user to share just that value." >&2
+    echo "Blocked: '$COMMAND' looks like it reads or moves '$clean' via Bash, which matches protected pattern '$MATCHED_PATTERN'. This is the same protection guard-secret-reads.sh applies to the Read tool, extended to cover Bash. If the path only appears as text (a search pattern), use the Grep tool instead. pr-watch's own state files are allowed by absolute path. If you need a specific value from this file, ask the user to share just that value." >&2
     exit 2
   fi
 done

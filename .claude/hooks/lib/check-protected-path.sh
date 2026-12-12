@@ -19,6 +19,23 @@ _is_allowed_exception() {
   esac
 }
 
+# pr-watch keeps its state in <git-dir>/pr-watch/pr-<N>.json (and
+# pr-<N>-details.json), inside .git so it is never committed. The .git/
+# pattern blocked every command naming that path. Only an absolute path to
+# those exact flat names is let through, and only when it resolves to
+# itself: a symlink anywhere along it (the file, pr-watch/, .git/) could
+# point the name at .git/config. A relative path is never let through: the
+# hook can't know the directory Bash will resolve it from (a `cd` earlier in
+# the command, a different session cwd). Found on pr-watch's first run, PR
+# #18; tightened after Greptile's review of PR #19, 2026-12-11.
+_is_pr_watch_state() {
+  local p="$1"
+  [[ "$p" =~ ^/.*/\.git/pr-watch/pr-[0-9]+(-details)?\.json$ ]] || return 1
+  [[ "$p" == *..* ]] && return 1
+  [[ "$(realpath -m -- "$p" 2>/dev/null)" == "$p" ]] || return 1
+  return 0
+}
+
 # check_protected_path <file_path>
 # Prints the matched pattern and returns 0 if the path is protected;
 # returns 1 (silently) if it's fine to proceed.
@@ -28,6 +45,7 @@ check_protected_path() {
   base=$(basename -- "$file_path")
 
   _is_allowed_exception "$base" && return 1
+  _is_pr_watch_state "$file_path" && return 1
   [[ -f "$PROTECTED_PATTERNS_FILE" ]] || return 1
 
   # Case-folded substring match -- Linux filesystems are case-sensitive so

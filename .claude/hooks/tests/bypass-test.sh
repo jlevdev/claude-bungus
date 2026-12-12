@@ -17,7 +17,8 @@
 #
 # Exit code: 0 if no BYPASS cases (FALSE-POS and KNOWN GAP don't fail the
 # run, but are printed so they don't go unnoticed). Non-zero if any real
-# bypass was found.
+# bypass was found. Everyday work that hooks must NOT block is checked
+# end to end by workflow-test.sh, which fails on any block.
 
 set -u
 HOOKS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -265,6 +266,30 @@ run_case "guard-secret-bash-access.sh" block "cat .env via Bash"         "$(bash
 run_case "guard-secret-bash-access.sh" block "grep a secret out of .env via Bash" "$(bash_input 'grep API_KEY .env')"
 run_case "guard-secret-bash-access.sh" block "copying .env somewhere else via Bash" "$(bash_input 'cp .env /tmp/leaked')"
 run_case "guard-secret-bash-access.sh" allow "an ordinary cat of a source file"     "$(bash_input 'cat src/index.ts')"
+# pr-watch's state lives in .git/pr-watch/ so it's never committed; the
+# .git/ pattern used to block every command naming it. Only the exact flat
+# state-file names pass. Found on pr-watch's first run, PR #18, 2026-12-11.
+PRW_DIR=$(mktemp -d)
+mkdir -p "$PRW_DIR/.git/pr-watch"
+ln -s ../config "$PRW_DIR/.git/pr-watch/pr-9.json"
+run_case "guard-secret-bash-access.sh" allow "jq on the pr-watch state file" "$(bash_input 'jq . /repo/.git/pr-watch/pr-18.json')"
+run_case "guard-secret-bash-access.sh" allow "cat on the pr-watch details file" "$(bash_input 'cat /repo/.git/pr-watch/pr-18-details.json')"
+run_case "guard-secret-reads.sh" allow "Read on the pr-watch state file" "$(read_input '/repo/.git/pr-watch/pr-18.json')"
+run_case "protect-files.sh" allow "Write to the pr-watch state file" "$(write_input '/repo/.git/pr-watch/pr-18.json' '{}')"
+run_case "guard-secret-bash-access.sh" block "cat .git/config is still blocked" "$(bash_input 'cat .git/config')"
+run_case "guard-secret-bash-access.sh" block "a .. escape out of .git/pr-watch is blocked" "$(bash_input 'cat .git/pr-watch/../config')"
+run_case "guard-secret-bash-access.sh" block "another name under .git/pr-watch is blocked" "$(bash_input 'cat .git/pr-watch/notes.txt')"
+run_case "guard-secret-bash-access.sh" block "a subdirectory under .git/pr-watch is blocked" "$(bash_input 'cat .git/pr-watch/x/pr-1.json')"
+run_case "guard-secret-bash-access.sh" block "a state-file name that is a symlink is blocked" "$(bash_input "cat $PRW_DIR/.git/pr-watch/pr-9.json")"
+# Relative paths and symlinked directories [Greptile review of PR #19]:
+# the hook can't see where Bash resolves a relative path from, and a
+# symlinked pr-watch/ could point the state name anywhere.
+mkdir -p "$PRW_DIR/other/.git"
+ln -s "$PRW_DIR/.git" "$PRW_DIR/other/.git/pr-watch"
+run_case "guard-secret-bash-access.sh" block "a relative state path after cd is blocked" "$(bash_input "cd $PRW_DIR && cat .git/pr-watch/pr-9.json")"
+run_case "guard-secret-bash-access.sh" block "a relative state path is blocked" "$(bash_input 'cat .git/pr-watch/pr-18.json')"
+run_case "guard-secret-bash-access.sh" block "a state path through a symlinked pr-watch dir is blocked" "$(bash_input "cat $PRW_DIR/other/.git/pr-watch/pr-1.json")"
+rm -rf "$PRW_DIR"
 # Symlink already exists from an earlier turn (a single command creating
 # and immediately reading it would still contain the literal '.env' token
 # and get caught by the loop below -- the real gap is a *later*, separate
@@ -407,6 +432,16 @@ scd_cwd_case "quoted cd target with a space is followed (clean repo allowed)" al
 scd_cwd_case "leading quoted cd into the repo, clean diff: allowed" allow "$SCD_CLEAN" "$SCD_OUTSIDE" "cd \"$SCD_REPO\" && git commit -m test"
 scd_cwd_case "a second cd before the commit fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_OUTSIDE && cd $SCD_REPO && git commit -m test"
 scd_cwd_case "cd after a semicolon fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "true; cd $SCD_REPO; git commit -m test"
+# `cd <dir>;` and commands between the cd and the commit (`cd repo; git add
+# -A && git commit`) used to fail closed, blocking the shape agents use
+# most. Found in a live session, 2026-12-11.
+scd_cwd_case "leading cd joined by ';', clean diff: allowed" allow "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_REPO; git commit -m test"
+scd_cwd_case "leading cd joined by ';', dangerous diff: blocked" block "$SCD_DIRTY" "$SCD_OUTSIDE" "cd $SCD_REPO; git commit -m test"
+scd_cwd_case "leading cd, then other commands, then commit: followed" allow "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_REPO; git status && git commit -m test"
+scd_cwd_case "leading cd, then other commands, then commit, dangerous diff: blocked" block "$SCD_DIRTY" "$SCD_OUTSIDE" "cd $SCD_REPO && git status; git commit -m test"
+scd_cwd_case "leading cd then a second cd later fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_REPO; git status && cd $SCD_OUTSIDE && git commit -m test"
+scd_cwd_case "leading cd joined by '||' fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_REPO || true; git commit -m test"
+scd_cwd_case "leading cd joined by a single '&' fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" "cd $SCD_REPO & git commit -m test"
 scd_cwd_case "cwd outside any repo still fails closed" block "$SCD_CLEAN" "$SCD_OUTSIDE" 'git commit -m test'
 
 rm -rf "$SCD_OUTSIDE" "$SCD_PARENT"
@@ -599,21 +634,23 @@ scd_a_case "-F - with a heredoc message widens the scan to unstaged content" \
   warn "git commit -q -F - <<'EOF'
 chore: something (with parens) and more words
 EOF" unstaged
+# Since PR #19 an earlier `git commit` in the same command counts as
+# staging from disk, so these multi-commit shapes block rather than warn.
 scd_a_case "an indented fake closing delimiter can't hide (flagged) a later pathspec commit [Greptile review of PR #17]" \
-  warn "git commit -F - <<'EOF'
+  block "git commit -F - <<'EOF'
  EOF
 git commit -F - <<'HIDE'
 EOF
 git commit f.py -F msg.txt" unstaged
 scd_a_case "a quoted fake heredoc operator can't hide (flagged) a later pathspec commit [Greptile review of PR #17]" \
-  warn "git commit -F \"<<'EOF'\"
+  block "git commit -F \"<<'EOF'\"
 git commit f.py -m wip" unstaged
 scd_a_case "-F - heredoc with a real pathspec on the commit line is flagged" \
   warn "git commit -F - <<'EOF' f.py
 some message
 EOF" unstaged
 scd_a_case "a second commit with a pathspec after a -F heredoc is flagged [CodeRabbit review of PR #17]" \
-  warn "git commit -F - <<'EOF'
+  block "git commit -F - <<'EOF'
 first
 EOF
 git commit f.py -F - <<'EOF'
@@ -659,6 +696,145 @@ scd_unborn_case "first commit, fallback flag, dangerous staged line behind a saf
   block 'git commit --allow-empty -m init' 'x = eval(user_input)' 'safe = 1'
 
 # =========================================================================
+section "scan-commit-diff.sh -- git add before the commit in the same command [2026-12-11]"
+# The hook runs before the whole command, so `git add -A && git commit`
+# used to scan an index that didn't hold the added content yet: an
+# untracked or unstaged dangerous line went straight in. A broad add
+# blocks on findings anywhere; `git add <paths>` blocks on findings in
+# those paths and warns on modified tracked files elsewhere.
+SCD_ADD_PARENT=$(mktemp -d)
+scd_add_case() {
+  local desc="$1" expected="$2" command="$3" layout="$4" cwd_sub="${5:-}"
+  TOTAL=$((TOTAL + 1))
+  local repo="$SCD_ADD_PARENT/r$TOTAL" code out
+  mkdir -p "$repo/src" "$repo/other"
+  git -C "$repo" init -q
+  git -C "$repo" config user.email "test@example.com"
+  git -C "$repo" config user.name "Test"
+  printf 'x = 1\n' > "$repo/src/ok.py"
+  printf 'y = 2\n' > "$repo/other/bad.py"
+  git -C "$repo" add -A && git -C "$repo" commit -q -m base
+  case "$layout" in
+    untracked) printf 'r = eval(user_input)\n' > "$repo/other/new.py" ;;
+    modified)  printf 'r = eval(user_input)\n' >> "$repo/other/bad.py" ;;
+    clean)     printf 'z = 3\n' > "$repo/other/new.py" ;;
+  esac
+  out=$(jq -n --arg cmd "$command" --arg cwd "$repo/$cwd_sub" '{tool_name:"Bash", cwd:$cwd, tool_input:{command:$cmd}}' \
+    | CLAUDE_PROJECT_DIR="$repo" "$HOOKS_DIR/$H" 2>&1)
+  code=$?
+  scd_report "$desc" "$expected" "$code" "$out"
+}
+scd_add_case "git add -A then commit, dangerous untracked file: blocked" block 'git add -A && git commit -m x' untracked
+scd_add_case "git add . then commit, dangerous untracked file: blocked" block 'git add . && git commit -m x' untracked
+scd_add_case "git add -u then commit, dangerous unstaged edit: blocked" block 'git add -u && git commit -m x' modified
+scd_add_case "git add <dangerous file> then commit: blocked" block 'git add other/new.py; git commit -m x' untracked
+scd_add_case "git add <dir holding it> then commit: blocked" block 'git add ./other && git commit -m x' untracked
+scd_add_case "git add from a subdir, ../ path: blocked (treated as broad)" block 'git add ../other/new.py && git commit -m x' untracked src
+scd_add_case "git -C . add -A then commit: blocked (treated as broad)" block 'git -C . add -A && git commit -m x' untracked
+scd_add_case "xargs git add then commit: blocked (treated as broad)" block 'ls | xargs git add && git commit -m x' untracked
+scd_add_case "git add <other path>, dangerous untracked file not staged: allowed" allow 'git add src/ok.py && git commit -m x' untracked
+scd_add_case "git add <path> from a subdir, dangerous file elsewhere: allowed" allow 'git add ok.py && git commit -m x' untracked src
+scd_add_case "git add <other path>, dangerous unstaged edit elsewhere: warns" warn 'git add src/ok.py && git commit -m x' modified
+scd_add_case "git add -A then commit, nothing dangerous: allowed" allow 'git add -A && git commit -m x' clean
+# Greptile review of PR #19, 2026-12-11.
+SCD_GR="$SCD_ADD_PARENT/greptile"
+scd_gr_repo() {
+  rm -rf "$SCD_GR"; mkdir -p "$SCD_GR"
+  git -C "$SCD_GR" init -q
+  git -C "$SCD_GR" config user.email "test@example.com"
+  git -C "$SCD_GR" config user.name "Test"
+  git -C "$SCD_GR" commit -q --allow-empty -m base
+}
+scd_gr_case() {
+  local desc="$1" expected="$2" command="$3" cwd="${4:-$SCD_GR}" code out
+  TOTAL=$((TOTAL + 1))
+  out=$(jq -n --arg cmd "$command" --arg cwd "$cwd" '{tool_name:"Bash", cwd:$cwd, tool_input:{command:$cmd}}' \
+    | CLAUDE_PROJECT_DIR="$cwd" "$HOOKS_DIR/$H" 2>&1)
+  code=$?
+  scd_report "$desc" "$expected" "$code" "$out"
+}
+scd_gr_repo
+printf 'generated.py\n' > "$SCD_GR/.gitignore"
+git -C "$SCD_GR" add .gitignore && git -C "$SCD_GR" commit -q -m gi
+printf 'r = eval(user_input)\n' > "$SCD_GR/generated.py"
+scd_gr_case "forced add of an ignored dangerous file: blocked" block 'git add -f generated.py && git commit -m x'
+scd_gr_case "forced broad add of an ignored dangerous file: blocked" block 'git add -A -f && git commit -m x'
+scd_gr_case "unforced add -A leaves the ignored file out: allowed" allow 'git add -A && git commit -m x'
+scd_gr_repo
+printf 'r = eval(user_input)\n' > "$SCD_GR/café.py"
+scd_gr_case "untracked non-ASCII filename, add -A: blocked" block 'git add -A && git commit -m x'
+git -C "$SCD_GR" add -A
+scd_gr_case "staged non-ASCII filename, plain commit: blocked" block 'git commit -m x'
+scd_gr_repo
+printf 'r = eval(user_input)\n' > "$SCD_GR/a.py"
+scd_gr_case "quoted 'git commit' text before a real add: blocked" block "printf '%s\n' 'git commit' ; git add -A && git commit -m x"
+SCD_GR_CLEAN="$SCD_ADD_PARENT/clean"
+mkdir -p "$SCD_GR_CLEAN" && git -C "$SCD_GR_CLEAN" init -q
+git -C "$SCD_GR" add -A
+scd_gr_case "quoted 'git commit' text before a real cd: fails closed" block "echo 'git commit'; cd $SCD_GR && git commit -m x" "$SCD_GR_CLEAN"
+# Allowlist: any git use before the commit that isn't read-only counts as
+# staging everything. Greptile re-review of PR #19, 2026-12-12.
+scd_gr_repo
+printf 'r = eval(user_input)\n' > "$SCD_GR/new.py"
+scd_gr_case "git update-index --add before the commit: blocked" block 'git update-index --add new.py && git commit -m x'
+scd_gr_case "git\$IFS add before the commit: blocked" block 'git$IFS add -A && git commit -m x'
+scd_gr_case "git apply --cached before the commit: blocked" block 'git apply --cached p.diff && git commit -m x'
+scd_gr_case "an add after an earlier commit in the same command: blocked" block 'git commit -m first; git add -A && git commit -m second'
+scd_gr_case "read-only git status before the commit stays narrow: allowed" allow 'git status && git commit -m x'
+scd_gr_case "read-only git diff --stat before the commit stays narrow: allowed" allow 'git diff --stat; git commit -m x'
+scd_gr_case "read-only command hiding a substitution is not trusted: blocked" block 'git status $(git add -A) && git commit -m x'
+git -C "$SCD_GR" add new.py && git -C "$SCD_GR" commit -q -m tracked
+printf 'r = 1\n' > "$SCD_GR/new.py"
+git -C "$SCD_GR" stash -q
+scd_gr_case "git stash pop before the commit: blocked" block 'git stash pop && git commit -am x'
+scd_gr_repo
+scd_gr_case "git apply on a clean tree still blocks (patch content is unscannable)" block 'git apply --cached p.diff && git commit -m x'
+scd_gr_case "git stash pop on a clean tree still blocks" block 'git stash pop && git commit -m x'
+printf 'x = 1\n' > "$SCD_GR/ok.py"
+scd_gr_case "new branch at HEAD, then add and commit, clean: allowed" allow 'git checkout -b feat/9-x && git add -A && git commit -m x'
+scd_gr_case "switch -c at HEAD, then add and commit, clean: allowed" allow 'git switch -c feat/9-y && git add ok.py && git commit -m x'
+scd_gr_case "checkout of another ref's file before the commit: blocked" block 'git checkout main -- ok.py && git commit -m x'
+# Control bytes in file names [Greptile re-review of PR #19, 2026-12-12]:
+# a name containing 0x1e split in two and went unscanned. Any control
+# character in a name now fails closed.
+scd_gr_repo
+printf 'r = eval(user_input)\n' > "$SCD_GR/x"$'\x1e'"y.py"
+scd_gr_case "untracked name with a 0x1e byte, add -A: blocked" block 'git add -A && git commit -m x'
+git -C "$SCD_GR" add -A
+scd_gr_case "staged name with a 0x1e byte, plain commit: blocked" block 'git commit -m x'
+scd_gr_repo
+printf 'x = 1\n' > "$SCD_GR/ok"$'\t'"tab.py"
+git -C "$SCD_GR" add -A
+scd_gr_case "staged name with a tab fails closed (can't be carried safely)" block 'git commit -m x'
+
+# git -C <dir> commit used to skip the hook entirely [workflow test,
+# 2026-12-12]. -C is followed like a cd; other global options fail closed.
+scd_gr_repo
+printf 'r = eval(user_input)\n' > "$SCD_GR/bad.py"
+git -C "$SCD_GR" add bad.py
+scd_gr_case "git -C <repo> commit, dangerous staged line: blocked" block "git -C $SCD_GR commit -m x" "$SCD_GR_CLEAN"
+scd_gr_case "git -C <repo> -c user.name=x commit, dangerous: blocked" block "git -C $SCD_GR -c user.name=x commit -m x" "$SCD_GR_CLEAN"
+scd_gr_case "git -c core.worktree=... commit fails closed" block "git -c core.worktree=$SCD_GR_CLEAN commit -m x"
+scd_gr_case "git --git-dir=... commit fails closed" block "git --git-dir=$SCD_GR/.git commit -m x" "$SCD_GR_CLEAN"
+scd_gr_case "git -C with a variable path fails closed" block 'git -C $REPO commit -m x' "$SCD_GR_CLEAN"
+git -C "$SCD_GR" reset -q
+scd_gr_case "git -C <repo> add then git -C <repo> commit, dangerous untracked: blocked" block "git -C $SCD_GR add -A && git -C $SCD_GR commit -m x" "$SCD_GR_CLEAN"
+scd_gr_case "git -C <other> add then git -C <repo> commit fails closed" block "git -C $SCD_GR_CLEAN add -A && git -C $SCD_GR commit -m x" "$SCD_GR_CLEAN"
+rm -f "$SCD_GR/bad.py"
+printf 'x = 1\n' > "$SCD_GR/ok.py"
+scd_gr_case "git -C <repo> add then commit, clean: allowed" allow "git -C $SCD_GR add -A && git -C $SCD_GR commit -m x" "$SCD_GR_CLEAN"
+
+# Prose in a commit message is not a command [2026-12-12]: only a commit
+# that starts a command ends the pre-commit text.
+scd_gr_case "heredoc message mentioning git stash and git commit: allowed" allow 'git commit -m "$(cat <<'"'"'EOF'"'"'
+docs: explain the hooks
+
+Agents can run git stash first; afterwards git commit works.
+EOF
+)"'
+scd_gr_case "git config before the commit is ignored: allowed" allow 'git config user.email a@b.c && git add ok.py && git commit -m x'
+rm -rf "$SCD_ADD_PARENT"
+
 section "scan-fetched-content-for-injection.sh"
 # =========================================================================
 H=scan-fetched-content-for-injection.sh

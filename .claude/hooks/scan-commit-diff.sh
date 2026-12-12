@@ -50,7 +50,17 @@ COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty')
 # command, including inside quoted text like `printf '%s\n' 'git commit'`,
 # which prints that string rather than running it. Found via CodeRabbit's
 # review of PR #10.
-if ! echo "$COMMAND" | grep -qE '(^|[;&|]+|\$\(|`)[[:space:]]*git[[:space:]]+commit\b'; then
+#
+# Global options before `commit` count too: `git -C <dir> commit` used to
+# skip this hook entirely (found by the day-to-day workflow test,
+# 2026-12-12). -C is followed like a leading cd, below; any other global
+# option on a commit fails closed.
+CMD_START='(^|[;&|(`]|\$\()[[:space:]]*'
+if ! echo "$COMMAND" | grep -qE "${CMD_START}git([[:space:]]+-[Cc][[:space:]]+[^[:space:];&|]+)*[[:space:]]+commit\b"; then
+  if echo "$COMMAND" | grep -qE "${CMD_START}git[[:space:]]+-[^;&|]*[[:space:]]commit([[:space:];&|)]|$)"; then
+    echo "Blocked: can't verify this commit is safe -- it passes git global options this hook can't follow. Use a plain 'git commit' or 'git -C <dir> commit' with an unquoted path, or cd into the repo first." >&2
+    exit 2
+  fi
   exit 0
 fi
 
@@ -59,20 +69,45 @@ fi
 # started in a parent folder (or one that added the repo with /add-dir)
 # used to have every commit blocked: `git diff` ran outside any repo. The
 # hook input's `cwd` is the shell's real working directory; a leading
-# `cd <dir> &&` moves it once more before the commit runs.
+# `cd <dir> &&` or `cd <dir>;` moves it once more before the commit runs,
+# possibly with other commands between (`cd repo; git add -A && git commit`).
+# With `;` a failed cd would leave the shell where it was, but the hook's own
+# cd into the same target below fails closed in that case too.
 #
-# Only that one leading shape is followed. Any other cd/pushd/popd before
+# Only that one leading cd is followed. Any further cd/pushd/popd before
 # the commit (a second cd, `cd a; cd b`, a subshell) could make this scan
 # one repo while the commit lands in another, so it fails closed instead.
+#
+# PRE_COMMIT is everything up to the LAST `git commit` that starts a
+# command (start of the string or a line, or after ; & | ( ` $( ). Cutting
+# at the first one let quoted text (`printf 'git commit'; git add -A && git
+# commit`, `echo 'git commit'; cd /dirty && git commit`) end it early,
+# hiding the real add or cd (Greptile review of PR #19, 2026-12-11).
+# Requiring command-start keeps message prose ("... then git commit works")
+# from being mistaken for the commit.
 BASE_DIR=$(echo "$INPUT" | jq -r '.cwd // empty')
 BASE_DIR="${BASE_DIR:-$CLAUDE_PROJECT_DIR}"
-PRE_COMMIT=$(echo "$INPUT" | jq -r '.tool_input.command // "" | (capture("^(?<pre>[\\s\\S]*?)\\bgit\\s+commit\\b") // {pre: ""}) | .pre')
-LEADING_CD=$(printf '%s' "$PRE_COMMIT" | jq -Rrs '(capture("^\\s*cd\\s+(\"(?<a>[^\"]*)\"|'"'"'(?<b>[^'"'"']*)'"'"'|(?<c>[^\\s;&|\"'"'"']+))\\s*&&\\s*$") // {}) | .a // .b // .c // empty')
+# A commit that starts a command; COMMIT_ANY is the same without the
+# capture, for the "no later commit" lookahead. \A, not ^: in jq's regex
+# engine ^ matches at every line start.
+COMMIT_RE='(?:\A|(?<=[;&|(`\n]))\s*git(?<opts>(?:\s+-[Cc]\s+[^\s;&|]+)*)\s+commit\b'
+COMMIT_ANY='(?:\A|(?<=[;&|(`\n]))\s*git(?:\s+-[Cc]\s+[^\s;&|]+)*\s+commit\b'
+PRE_COMMIT=$(echo "$INPUT" | jq -r --arg re "\A(?<pre>[\s\S]*?)$COMMIT_RE(?![\s\S]*$COMMIT_ANY)" '.tool_input.command // "" | (capture($re) // {pre: ""}) | .pre')
+COMMIT_OPTS=$(echo "$INPUT" | jq -r --arg re "$COMMIT_RE(?![\s\S]*$COMMIT_ANY)" '.tool_input.command // "" | (capture($re) // {opts: ""}) | .opts')
+LEADING_CD=$(printf '%s' "$PRE_COMMIT" | jq -Rrs '(capture("^\\s*cd\\s+(\"(?<a>[^\"]*)\"|'"'"'(?<b>[^'"'"']*)'"'"'|(?<c>[^\\s;&|\"'"'"']+))\\s*(&&|;)") // {}) | .a // .b // .c // empty')
+# What runs between that cd and the commit; checked below for further cds.
+AFTER_CD=$(printf '%s' "$PRE_COMMIT" | jq -Rrs '(capture("^\\s*cd\\s+(\"[^\"]*\"|'"'"'[^'"'"']*'"'"'|[^\\s;&|\"'"'"']+)\\s*(&&|;)(?<rest>[\\s\\S]*)$") // {rest: ""}) | .rest')
 _block_unfollowable_cd() {
   echo "Blocked: can't verify this commit is safe -- the 'cd $LEADING_CD' before the commit $1, so the shell could land somewhere other than the directory this hook would scan. Run the cd as its own command first, then commit." >&2
   exit 2
 }
+_moves_dir() { printf '%s' "$1" | grep -qE '(^|[^[:alnum:]_-])(cd|pushd|popd)([[:space:]]|$)'; }
+_block_untracked_cd() {
+  echo "Blocked: can't verify this commit is safe -- the command changes directory before committing in a way this hook can't follow (only one leading 'cd <dir> &&' or 'cd <dir>;' is supported). Run the cd as its own command first, then commit." >&2
+  exit 2
+}
 if [[ -n "$LEADING_CD" ]]; then
+  _moves_dir "$AFTER_CD" && _block_untracked_cd
   # The hook reads the target as literal text; the shell expands it. Any
   # character the shell would reinterpret (variables, command substitution,
   # escapes, globs, history, ~user, redirections) could make the two
@@ -99,10 +134,31 @@ if [[ -n "$LEADING_CD" ]]; then
   esac
   [[ "$LEADING_CD" == /* ]] || LEADING_CD="$BASE_DIR/$LEADING_CD"
   BASE_DIR="$LEADING_CD"
-elif printf '%s' "$PRE_COMMIT" | grep -qE '(^|[^[:alnum:]_-])(cd|pushd|popd)([[:space:]]|$)'; then
-  echo "Blocked: can't verify this commit is safe -- the command changes directory before committing in a way this hook can't follow (only a single leading 'cd <dir> &&' is supported). Run the cd as its own command first, then commit." >&2
-  exit 2
+elif _moves_dir "$PRE_COMMIT"; then
+  _block_untracked_cd
 fi
+
+# `git -C <dir> commit` runs in <dir>, resolved from wherever the cd left
+# the shell. Same literal-only rule as the cd target; -c is allowed only for
+# user.name/user.email, since others (core.worktree, ...) can move the tree.
+COMMIT_C_DIR=""
+read -ra _copts <<< "$COMMIT_OPTS"
+_i=0
+while [[ $_i -lt ${#_copts[@]} ]]; do
+  _flag="${_copts[$_i]}"; _val="${_copts[$((_i + 1))]:-}"; _i=$((_i + 2))
+  if [[ "$_flag" == "-c" ]]; then
+    [[ "$_val" =~ ^user\.(name|email)=[^\'\"\$\`]*$ ]] && continue
+    echo "Blocked: can't verify this commit is safe -- 'git -c $_val commit' can change which tree is committed. Drop the -c, or set it with 'git config' as its own command first." >&2
+    exit 2
+  fi
+  case "$_val" in "~") _val="$HOME" ;; "~/"*) _val="$HOME/${_val#\~/}" ;; esac
+  if [[ ! "$_val" =~ ^[A-Za-z0-9._/+@:,=-]+$ ]]; then
+    echo "Blocked: can't verify this commit is safe -- the 'git -C $_val' path contains characters the shell may reinterpret. Use a plain absolute path, or cd into the repo first." >&2
+    exit 2
+  fi
+  [[ "$_val" == /* ]] && BASE_DIR="$_val" || BASE_DIR="$BASE_DIR/$_val"
+  COMMIT_C_DIR="${COMMIT_C_DIR:+$COMMIT_C_DIR }$_val"
+done
 
 if ! cd "$BASE_DIR" 2>/dev/null; then
   echo "Blocked: can't verify this commit is safe -- couldn't enter the commit's directory ('$BASE_DIR'). Refusing to allow an unscanned commit; resolve the error and retry." >&2
@@ -209,6 +265,157 @@ if [[ "$DIFF_REF" == "--cached" ]]; then
   fi
 fi
 
+# Runs `git <args> -z` and prints the names one per line, unquoted. Git's
+# default output quotes non-ASCII names ("caf\303\251.py"), which the scan
+# then failed to open, skipping the file (Greptile review of PR #19). The
+# NUL-separated output is read directly, and any name with a control
+# character (newline, 0x1e, ...) fails closed: one per line can't carry it,
+# and an earlier version that swapped NUL for 0x1e let a name containing
+# 0x1e split in two and go unscanned (Greptile re-review of PR #19).
+# Runs in a command substitution, so it returns non-zero and the caller
+# blocks via _names_failed.
+_git_names() {
+  local tmp name
+  tmp=$(mktemp) || return 1
+  # -z goes right after the subcommand: after a `--` it would be read as a
+  # pathspec and the output would silently stop being NUL-separated.
+  if ! git -c core.quotePath=false "$1" -z "${@:2}" > "$tmp" 2>/dev/null; then
+    rm -f "$tmp"; return 1
+  fi
+  while IFS= read -r -d '' name; do
+    if [[ "$name" =~ [[:cntrl:]] ]]; then rm -f "$tmp"; return 1; fi
+    printf '%s\n' "$name"
+  done < "$tmp"
+  # Anything left without a closing NUL means the output wasn't what this
+  # reader expects; fail closed rather than drop it.
+  if [[ -n "$name" ]]; then rm -f "$tmp"; return 1; fi
+  rm -f "$tmp"
+}
+_names_failed() {
+  echo "Blocked: can't verify this commit is safe -- git couldn't list the files this commit may include, or a file name contains a control character (newline, tab, ...), which this hook can't scan. Resolve that, then commit." >&2
+  exit 2
+}
+
+# Staging in the same command (`git add -A && git commit -m x`) runs after
+# this hook, so at scan time the content it will stage is still unstaged or
+# untracked, and a --cached scan sees none of it. This let an unstaged
+# dangerous line through in the shape agents use most. Found while
+# adding the workflow regression tests, 2026-12-11.
+#
+# An allowlist, not a denylist. Every command before the commit that
+# mentions git falls into one of four groups:
+#   - read-only, with no $ or backtick (status, diff, log, show, fetch,
+#     rev-parse, remote, ls-files, branch listing), config (changes settings,
+#     not content), or creating a branch at HEAD (`checkout -b <name>`,
+#     `switch -c <name>`): ignored;
+#   - the plain shape `git add <paths>`, read for its paths: findings in
+#     those paths block, findings elsewhere warn;
+#   - staging content that is already on disk (add/stage in any other
+#     shape, rm, mv, update-index, an earlier commit): treated as staging
+#     everything, so findings anywhere in the working tree or in untracked
+#     files block;
+#   - anything else (apply, stash, merge, pull, checkout <ref> -- file,
+#     restore, reset, cherry-pick, git -C, git$IFS, xargs, a subshell):
+#     blocked outright. These can bring in content that isn't on disk yet,
+#     which no scan made now can see.
+# Switched from recognising only add/stage after Greptile's review of PR
+# #19 found update-index, apply --cached and git$IFS add went unscanned,
+# 2026-12-12.
+STAGE_MODE=""
+STAGE_FORCE=""
+STAGE_PATHS=()
+ADD_PREFIX=$(git -C "$BASE_DIR" rev-parse --show-prefix 2>/dev/null)
+_read_only_git() {
+  [[ "$1" == *'$'* || "$1" == *'`'* ]] && return 1
+  [[ "$1" =~ ^git[[:space:]]+(status|diff|log|show|fetch|rev-parse|remote|ls-files|config)([[:space:]]|$) ]] && return 0
+  [[ "$1" =~ ^git[[:space:]]+branch([[:space:]]+(--list|-a|-r|-v|-vv|--show-current|--all|--remotes))*$ ]] && return 0
+  [[ "$1" =~ ^git[[:space:]]+(checkout[[:space:]]+-b|switch[[:space:]]+-c)[[:space:]]+[A-Za-z0-9._/-]+$ ]] && return 0
+  return 1
+}
+_stages_from_disk() {
+  [[ "$1" =~ ^git[[:space:]]+(add|stage|rm|mv|update-index|commit)([[:space:]]|$) ]]
+}
+_block_unscannable() {
+  echo "Blocked: can't verify this commit is safe -- '$1' runs before the commit in the same command and can bring in content this hook can't scan yet. Run it as its own command first, then commit." >&2
+  exit 2
+}
+while IFS= read -r seg; do
+  seg=$(printf '%s' "$seg" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+  # The leading cd was already followed above. `git` counts only as a
+  # command (`git <word>`, `git$...`), not as a path part (/home/git/x) or a
+  # word in quoted text ('ready for git'). Greptile review of PR #19.
+  [[ -n "$LEADING_CD" && "$seg" =~ ^cd[[:space:]] ]] && continue
+  printf '%s' "$seg" | grep -qE '(^|[^[:alnum:]_./-])git([[:space:]]+[-[:alpha:]]|\$)' || continue
+  # `git -C <dir> add ...` with the commit's own -C dir is the same as a
+  # plain add from that dir. A different -C stays unrecognised and blocks.
+  if [[ -n "$COMMIT_C_DIR" && "$seg" == "git -C $COMMIT_C_DIR "* ]]; then
+    seg="git ${seg#"git -C $COMMIT_C_DIR "}"
+  fi
+  _read_only_git "$seg" && continue
+  # -f/--force stages ignored files too, and update-index never consults
+  # .gitignore (Greptile review of PR #19).
+  if printf '%s' "$seg" | grep -qE '(add|stage)[^;&|]*(^|[[:space:]])(--force|-[a-zA-Z]*f[a-zA-Z]*)([[:space:]]|$)|update-index'; then
+    STAGE_FORCE=1
+  fi
+  _stages_from_disk "$seg" || _block_unscannable "$seg"
+  if [[ ! "$seg" =~ ^git[[:space:]]+(add|stage)([[:space:]]|$) ]]; then
+    STAGE_MODE="broad"; continue
+  fi
+  read -ra toks <<< "${seg#git}"
+  any_path=""
+  for t in "${toks[@]:1}"; do
+    case "$t" in
+      --|-v|--verbose|-N|--intent-to-add|-f|--force) continue ;;
+      -*) STAGE_MODE="broad"; continue ;;
+    esac
+    if [[ ! "$t" =~ ^[A-Za-z0-9_+@,=-][A-Za-z0-9._/+@,=-]*$ || "$t" == *..* ]]; then
+      t2="${t#./}"
+      if [[ "$t" == ./* && "$t2" =~ ^[A-Za-z0-9_+@,=-][A-Za-z0-9._/+@,=-]*$ && "$t2" != *..* ]]; then
+        t="$t2"
+      else
+        STAGE_MODE="broad"; continue
+      fi
+    fi
+    t="${t%/}"
+    STAGE_PATHS+=("$ADD_PREFIX$t"); any_path=1
+  done
+  [[ -z "$any_path" ]] && STAGE_MODE="broad"
+  [[ -z "$STAGE_MODE" ]] && STAGE_MODE="paths"
+done < <(printf '%s\n' "$PRE_COMMIT" | sed -E 's/(&&|\|\||[;|])/\n/g')
+
+UNTRACKED=""
+if [[ -n "$STAGE_MODE" ]]; then
+  [[ "$DIFF_REF" == "--cached" ]] && DIFF_REF="HEAD"
+  WIDENED_BY="${WIDENED_BY:-add}"
+  UNTRACKED=$(_git_names ls-files --others --exclude-standard) || _names_failed
+  if [[ -n "$STAGE_FORCE" ]]; then
+    # A forced add can stage ignored files. Scoped to the add's paths when
+    # it named them; a broad forced add lists every ignored file, so it
+    # fails closed past a size that would make the scan crawl.
+    if [[ "$STAGE_MODE" == "paths" ]]; then
+      IGNORED=$(_git_names ls-files --others --ignored --exclude-standard -- "${STAGE_PATHS[@]}") || _names_failed
+    else
+      IGNORED=$(_git_names ls-files --others --ignored --exclude-standard) || _names_failed
+    fi
+    if [[ $(printf '%s' "$IGNORED" | grep -c '') -gt 5000 ]]; then
+      echo "Blocked: can't verify this commit is safe -- a forced git add in the same command could stage more than 5000 ignored files, too many to scan. Run the add as its own command, check what it staged, then commit." >&2
+      exit 2
+    fi
+    [[ -n "$IGNORED" ]] && UNTRACKED+=$'\n'"$IGNORED"
+  fi
+fi
+
+# True when the pre-commit add will stage $1.
+_staged_by_add() {
+  [[ "$STAGE_MODE" == "broad" ]] && return 0
+  [[ "$STAGE_MODE" == "paths" ]] || return 1
+  local sp
+  for sp in "${STAGE_PATHS[@]}"; do
+    [[ "$1" == "$sp" || "$1" == "$sp"/* ]] && return 0
+  done
+  return 1
+}
+
 # A repo with no commits has no HEAD, so `git diff HEAD` fails and every
 # -a/pathspec commit would be blocked, including a new repo's first commit.
 # Diff against the empty tree instead: it lists everything in the working
@@ -229,14 +436,20 @@ DIFF_REFS=("--cached")
 
 CHANGED_FILES=""
 for ref in "${DIFF_REFS[@]}"; do
-  REF_FILES=$(git diff "$ref" --name-only 2>&1)
+  REF_FILES=$(_git_names diff "$ref" --name-only)
   GIT_RC=$?
   if [[ "$GIT_RC" -ne 0 ]]; then
-    echo "Blocked: can't verify this commit is safe -- 'git diff $ref --name-only' failed (git said: $REF_FILES). Refusing to allow an unscanned commit; resolve the git error and retry." >&2
+    echo "Blocked: can't verify this commit is safe -- 'git diff $ref --name-only' failed ($(git diff "$ref" --name-only 2>&1 >/dev/null | head -c 300)), or a changed file's name contains a control character. Refusing to allow an unscanned commit; resolve that and retry." >&2
     exit 2
   fi
   CHANGED_FILES+="$REF_FILES"$'\n'
 done
+# Untracked files only get into the commit through a pre-commit add.
+if [[ -n "$UNTRACKED" ]]; then
+  while IFS= read -r uf; do
+    _staged_by_add "$uf" && CHANGED_FILES+="$uf"$'\n'
+  done <<< "$UNTRACKED"
+fi
 CHANGED_FILES=$(printf '%s' "$CHANGED_FILES" | sed '/^$/d' | sort -u)
 [[ -z "$CHANGED_FILES" ]] && exit 0
 
@@ -267,7 +480,7 @@ _added_lines() {
 
 # Staged findings always block: that content is in the commit. Findings
 # only in the wider diff block when -a/--all says the working tree is
-# being committed. When the scan widened only because leftover text
+# being committed, or a pre-commit git add will stage that file. When the scan widened only because leftover text
 # *might* be a pathspec (WIDENED_BY=guess), they warn instead: the guess
 # fires on far more than real pathspecs -- any line starting `git commit`
 # inside a heredoc or script, any -F heredoc message -- and blocking on it
@@ -284,12 +497,16 @@ while IFS= read -r file; do
 
   [[ "$DIFF_REF" == "--cached" ]] && continue
   WIDE_ADDED=$(_added_lines "$DIFF_REF" "$file")
+  # An untracked file has no diff; all of its text is new. Binary is skipped.
+  if [[ -z "$WIDE_ADDED" && -n "$UNTRACKED" ]] && grep -qxF -- "$file" <<< "$UNTRACKED" && grep -Iq . -- "$file" 2>/dev/null; then
+    WIDE_ADDED=$(cat -- "$file")
+  fi
   # Lines already scanned as staged aren't reported twice.
   if [[ -n "$STAGED_ADDED" && -n "$WIDE_ADDED" ]]; then
     WIDE_ADDED=$(echo "$WIDE_ADDED" | grep -vxF -- "$STAGED_ADDED")
   fi
   [[ -z "$WIDE_ADDED" ]] && continue
-  if [[ "$WIDENED_BY" == "all" ]]; then
+  if [[ "$WIDENED_BY" == "all" ]] || _staged_by_add "$file"; then
     FINDINGS+=$(_match_patterns "$WIDE_ADDED" "$file")
   else
     WARNINGS+=$(_match_patterns "$WIDE_ADDED" "$file")
@@ -307,7 +524,7 @@ if [[ -n "$FINDINGS" ]]; then
 fi
 
 if [[ -n "$WARNINGS" ]]; then
-  MSG="scan-commit-diff.sh: this command may commit unstaged changes (it couldn't rule out a pathspec), and those unstaged changes match known-dangerous code patterns:
+  MSG="scan-commit-diff.sh: this command may commit unstaged changes (it couldn't rule out a pathspec, or a git add before the commit may stage them), and those unstaged changes match known-dangerous code patterns:
 $WARNINGS
 
 Allowed, not blocked. If this command does commit these files, check the flagged lines are safe; if the match came from unrelated text (a heredoc or script that mentions git commit), ignore this."

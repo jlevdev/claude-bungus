@@ -103,6 +103,16 @@
             "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/scan-fetched-content-for-injection.sh"
           }
         ]
+      },
+      {
+        "matcher": "Bash|Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/tests/check-workflow-after-hook-edit.sh",
+            "timeout": 120
+          }
+        ]
       }
     ]
   }

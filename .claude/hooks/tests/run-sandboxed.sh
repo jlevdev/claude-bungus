@@ -1,5 +1,6 @@
 #!/bin/bash
-# Runs bypass-test.sh inside an isolated, network-less Docker container.
+# Runs bypass-test.sh and workflow-test.sh inside an isolated, network-less
+# Docker container.
 #
 # Why: the hooks only inspect the JSON they're handed (scan-commit-diff.sh
 # also reads a fixture git repo), but running the whole suite with
@@ -27,4 +28,4 @@ docker run --rm \
   -w /repo \
   -e CLAUDE_PROJECT_DIR=/repo \
   "$IMAGE" \
-  bash ./.claude/hooks/tests/bypass-test.sh
+  bash -c './.claude/hooks/tests/bypass-test.sh && ./.claude/hooks/tests/workflow-test.sh'
