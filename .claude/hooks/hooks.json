@@ -86,6 +86,21 @@
             "type": "command",
             "if": "Bash(gh api:*)",
             "command": "\"${CLAUDE_PLUGIN_ROOT}\"/.claude/hooks/scan-fetched-content-for-injection.sh"
+          },
+          {
+            "type": "command",
+            "if": "Bash(gh pr checks:*)",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/.claude/hooks/scan-fetched-content-for-injection.sh"
+          },
+          {
+            "type": "command",
+            "if": "Bash(gh run view:*)",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/.claude/hooks/scan-fetched-content-for-injection.sh"
+          },
+          {
+            "type": "command",
+            "if": "Bash(gh issue view:*)",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/.claude/hooks/scan-fetched-content-for-injection.sh"
           }
         ]
       }
