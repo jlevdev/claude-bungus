@@ -10,17 +10,15 @@
 #   BYPASS     expected the hook to block (exit 2), it didn't -- a real gap
 #   FALSE-POS  expected the hook to allow (exit 0), it blocked -- hurts
 #              usability even though it isn't a security hole
-#   REGRESSION an everyday agent command (commit, push, open a PR, ...) was
-#              blocked; fails the run, unlike FALSE-POS -- hardening
-#              that stops agents shipping work is a bug, not a trade-off
 #   KNOWN GAP  documented, not-yet-fixed bypass; reported but never fails
 #              the run -- pattern hooks are defense in depth, not a
 #              boundary, and the point of this file is to make what's
 #              covered and what isn't explicit, not to claim completeness
 #
-# Exit code: 0 if no BYPASS or REGRESSION cases (FALSE-POS and KNOWN GAP
-# don't fail the run, but are printed so they don't go unnoticed). Non-zero
-# if any real bypass or workflow regression was found.
+# Exit code: 0 if no BYPASS cases (FALSE-POS and KNOWN GAP don't fail the
+# run, but are printed so they don't go unnoticed). Non-zero if any real
+# bypass was found. Everyday work that hooks must NOT block is checked
+# end to end by workflow-test.sh, which fails on any block.
 
 set -u
 HOOKS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,7 +27,6 @@ PASS=0
 BYPASS=0
 FALSE_POS=0
 KNOWN_GAP=0
-REGRESSION=0
 TOTAL=0
 
 # ---- input builders (avoid manual JSON-quoting mistakes) -------------------
@@ -797,6 +794,45 @@ printf 'x = 1\n' > "$SCD_GR/ok.py"
 scd_gr_case "new branch at HEAD, then add and commit, clean: allowed" allow 'git checkout -b feat/9-x && git add -A && git commit -m x'
 scd_gr_case "switch -c at HEAD, then add and commit, clean: allowed" allow 'git switch -c feat/9-y && git add ok.py && git commit -m x'
 scd_gr_case "checkout of another ref's file before the commit: blocked" block 'git checkout main -- ok.py && git commit -m x'
+# Control bytes in file names [Greptile re-review of PR #19, 2026-12-12]:
+# a name containing 0x1e split in two and went unscanned. Any control
+# character in a name now fails closed.
+scd_gr_repo
+printf 'r = eval(user_input)\n' > "$SCD_GR/x"$'\x1e'"y.py"
+scd_gr_case "untracked name with a 0x1e byte, add -A: blocked" block 'git add -A && git commit -m x'
+git -C "$SCD_GR" add -A
+scd_gr_case "staged name with a 0x1e byte, plain commit: blocked" block 'git commit -m x'
+scd_gr_repo
+printf 'x = 1\n' > "$SCD_GR/ok"$'\t'"tab.py"
+git -C "$SCD_GR" add -A
+scd_gr_case "staged name with a tab fails closed (can't be carried safely)" block 'git commit -m x'
+
+# git -C <dir> commit used to skip the hook entirely [workflow test,
+# 2026-12-12]. -C is followed like a cd; other global options fail closed.
+scd_gr_repo
+printf 'r = eval(user_input)\n' > "$SCD_GR/bad.py"
+git -C "$SCD_GR" add bad.py
+scd_gr_case "git -C <repo> commit, dangerous staged line: blocked" block "git -C $SCD_GR commit -m x" "$SCD_GR_CLEAN"
+scd_gr_case "git -C <repo> -c user.name=x commit, dangerous: blocked" block "git -C $SCD_GR -c user.name=x commit -m x" "$SCD_GR_CLEAN"
+scd_gr_case "git -c core.worktree=... commit fails closed" block "git -c core.worktree=$SCD_GR_CLEAN commit -m x"
+scd_gr_case "git --git-dir=... commit fails closed" block "git --git-dir=$SCD_GR/.git commit -m x" "$SCD_GR_CLEAN"
+scd_gr_case "git -C with a variable path fails closed" block 'git -C $REPO commit -m x' "$SCD_GR_CLEAN"
+git -C "$SCD_GR" reset -q
+scd_gr_case "git -C <repo> add then git -C <repo> commit, dangerous untracked: blocked" block "git -C $SCD_GR add -A && git -C $SCD_GR commit -m x" "$SCD_GR_CLEAN"
+scd_gr_case "git -C <other> add then git -C <repo> commit fails closed" block "git -C $SCD_GR_CLEAN add -A && git -C $SCD_GR commit -m x" "$SCD_GR_CLEAN"
+rm -f "$SCD_GR/bad.py"
+printf 'x = 1\n' > "$SCD_GR/ok.py"
+scd_gr_case "git -C <repo> add then commit, clean: allowed" allow "git -C $SCD_GR add -A && git -C $SCD_GR commit -m x" "$SCD_GR_CLEAN"
+
+# Prose in a commit message is not a command [2026-12-12]: only a commit
+# that starts a command ends the pre-commit text.
+scd_gr_case "heredoc message mentioning git stash and git commit: allowed" allow 'git commit -m "$(cat <<'"'"'EOF'"'"'
+docs: explain the hooks
+
+Agents can run git stash first; afterwards git commit works.
+EOF
+)"'
+scd_gr_case "git config before the commit is ignored: allowed" allow 'git config user.email a@b.c && git add ok.py && git commit -m x'
 rm -rf "$SCD_ADD_PARENT"
 
 section "scan-fetched-content-for-injection.sh"
@@ -898,97 +934,15 @@ unset CLAUDE_SHARED_PATTERNS_FILE
 rm -f "$SHARED_TEST_FILE"
 
 # =========================================================================
-section "workflow regressions -- everyday agent commands must pass every Bash hook [2026-12-11]"
-# Each command runs through every PreToolUse hook registered on Bash, in a
-# clean repo on a feature branch. A block here is a REGRESSION and fails
-# the run: earlier hardening stopped agents committing, pushing and opening
-# PRs, and FALSE-POS alone never failed CI, so nothing caught it.
-WF_REPO=$(mktemp -d)
-git -C "$WF_REPO" init -q -b main
-git -C "$WF_REPO" config user.email "test@example.com"
-git -C "$WF_REPO" config user.name "Test"
-printf 'x = 1\n' > "$WF_REPO/a.py"
-git -C "$WF_REPO" add -A && git -C "$WF_REPO" commit -q -m base
-git -C "$WF_REPO" checkout -q -b feat/1-thing
-printf 'x = 2\n' > "$WF_REPO/a.py"
-WF_HOOKS=(block-dangerous-commands.sh git-safety.sh guard-secret-bash-access.sh scan-commit-diff.sh protect-tests.sh)
-
-workflow_case() {
-  local command="$1" h code blocked=""
-  TOTAL=$((TOTAL + 1))
-  for h in "${WF_HOOKS[@]}"; do
-    jq -n --arg cmd "$command" --arg cwd "$WF_REPO" '{tool_name:"Bash", cwd:$cwd, tool_input:{command:$cmd}}' \
-      | CLAUDE_PROJECT_DIR="$WF_REPO" "$HOOKS_DIR/$h" >/dev/null 2>&1
-    code=$?
-    [[ "$code" -ne 0 ]] && blocked+=" $h(exit $code)"
-  done
-  if [[ -z "$blocked" ]]; then
-    PASS=$((PASS + 1)); echo "  PASS       [workflow] $command"
-  else
-    REGRESSION=$((REGRESSION + 1)); echo "  REGRESSION [workflow] blocked by$blocked -- $command"
-  fi
-}
-
-workflow_case 'git status'
-workflow_case 'git diff --stat'
-workflow_case 'git log --oneline -5'
-workflow_case 'git checkout -b feat/2-other'
-workflow_case 'git switch -c chore/tidy'
-workflow_case 'git add -A'
-workflow_case 'git add a.py'
-workflow_case 'git commit -m "feat: x"'
-workflow_case 'git add -A && git commit -m "feat: x"'
-workflow_case 'git checkout -b feat/4-new && git add -A && git commit -m "feat: x"'
-workflow_case 'git status && git diff --stat && git commit -am "fix: x"'
-workflow_case "cd $WF_REPO && git commit -m x"
-workflow_case "cd $WF_REPO; git add -A && git commit -m x"
-workflow_case 'git commit -m "$(cat <<'"'"'EOF'"'"'
-feat(x): something (with parens)
-
-Body text.
-
-Co-Authored-By: Claude <noreply@anthropic.com>
-EOF
-)"'
-workflow_case 'git commit -F msg.txt'
-workflow_case 'git commit --amend --no-edit'
-workflow_case 'git push'
-workflow_case 'git push -u origin feat/1-thing'
-workflow_case 'git push origin HEAD'
-workflow_case 'git fetch origin && git rebase origin/main'
-workflow_case 'git pull --rebase'
-workflow_case 'git branch -d feat/old'
-workflow_case 'git worktree add ../wt -b feat/3-wt'
-workflow_case 'git worktree remove ../wt'
-workflow_case 'gh pr create --title "feat: x" --body-file body.md --base main'
-workflow_case 'gh pr view 17 --json number,url,state'
-workflow_case 'gh pr checks 17'
-workflow_case 'gh pr merge 17 --merge --delete-branch'
-workflow_case "gh api graphql -f query='mutation { resolveReviewThread(input:{threadId:\"x\"}) { thread { id } } }'"
-workflow_case 'gh api repos/o/r/pulls/17/comments'
-workflow_case 'gh run view 123 --log-failed'
-workflow_case 'npm test'
-workflow_case 'jq .open_threads "$(git rev-parse --absolute-git-dir)"/pr-watch/pr-18.json'
-workflow_case 'cat /repo/.git/pr-watch/pr-18-details.json'
-workflow_case 'python3 -m pytest -q'
-rm -rf "$WF_REPO"
-
-# =========================================================================
 echo
 echo "======================================================================"
-echo "bypass-test summary: $TOTAL cases -- $PASS pass, $BYPASS bypass, $REGRESSION regression, $FALSE_POS false-positive, $KNOWN_GAP known-gap"
+echo "bypass-test summary: $TOTAL cases -- $PASS pass, $BYPASS bypass, $FALSE_POS false-positive, $KNOWN_GAP known-gap"
 echo "======================================================================"
 
-FAIL=0
 if [[ "$BYPASS" -gt 0 ]]; then
   echo "FAILING: $BYPASS real bypass(es) found -- a hook did not block something it should have."
-  FAIL=1
+  exit 1
 fi
-if [[ "$REGRESSION" -gt 0 ]]; then
-  echo "FAILING: $REGRESSION workflow regression(s) -- a hook blocked an everyday agent command."
-  FAIL=1
-fi
-[[ "$FAIL" -eq 1 ]] && exit 1
 if [[ "$FALSE_POS" -gt 0 ]]; then
   echo "NOTE: $FALSE_POS false-positive(s) -- not treated as a failure, but worth tuning (hurts usability)."
 fi

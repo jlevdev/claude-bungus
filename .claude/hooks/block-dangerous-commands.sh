@@ -32,7 +32,7 @@ while IFS= read -r segment; do
     esac
   done
   if [[ "$has_r" -eq 1 && "$has_f" -eq 1 ]]; then
-    echo "Blocked: '$COMMAND' looks like a recursive force-delete (rm -r and -f, combined or separate, any order/case) in '$segment'. If this is genuinely needed, ask the user to run it manually." >&2
+    echo "Blocked: '$COMMAND' looks like a recursive force-delete (rm -r and -f, combined or separate, any order/case) in '$segment'. To delete a directory, 'rm -r <dir>' (without -f) works. If 'rm -rf' only appears as text (a commit message, heredoc or search pattern), put that text in a file instead (git commit -F <file>, grep -f <file>). Otherwise ask the user to run it." >&2
     exit 2
   fi
 done < <(echo "$COMMAND" | tr ';&|' '\n')
