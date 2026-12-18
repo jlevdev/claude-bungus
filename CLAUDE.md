@@ -4,7 +4,7 @@ The source of the **`bg`** Claude Code plugin: Matt Pocock's engineering skills 
 
 ## Layout
 
-- `.claude/skills/`: all skills. Most are Pocock's, copied unchanged and listed with their upstream commit in `skills-lock.json`. Ours: `pr-create` (opens a PR, body via his `pr` skill) and `pr-watch` (opens one if needed, then walks reviewer feedback and failing checks until green). Modified: `implement` (adds a Playwright check before committing) and `research` (adds prompt-injection and package-vetting protections).
+- `.claude/skills/`: all skills. Most are Pocock's, copied unchanged and listed with their upstream commit in `skills-lock.json`. Ours: `pr-create` (opens a PR, body via his `pr` skill) and `pr-watch` (opens one if needed, then walks reviewer feedback and failing checks until green). Modified: `implement` (adds a Playwright check before committing), `research` (adds prompt-injection and package-vetting protections) and `setup-project` (renamed from his `setup-matt-pocock-skills`; adds Section D, code standards: checks, architecture boundaries and a seed `CODING_STANDARDS.md`).
 - `.claude/hooks/`: security hooks; see `.claude/hooks/lib/README.md`. Tests in `.claude/hooks/tests/`, run by `.github/workflows/hook-tests.yml`.
 - `research/`: dated research notes behind past decisions.
 
@@ -28,6 +28,7 @@ The hooks read command text, not what the shell will do with it, so a few comman
 - **Changing directory:** use one leading `cd <dir> &&` (or `;`) with an absolute or `./` path, or `git -C <dir>` with a plain path. A second `cd`, a quoted or variable path, or other global options such as `--git-dir` fail closed.
 - **Files under `.git/`:** these are protected. pr-watch's state files are the exception, and only by absolute path (`$(git rev-parse --absolute-git-dir)/pr-watch/pr-<N>.json`).
 - **Deleting:** `rm <file>`, `rm -f <file>`, `rm -r <dir>` and `git rm -r <dir>` all work. Only `rm -rf` is blocked; drop the `-f`.
+- **New dependencies ask first:** `npm install <pkg>`, `pip install <pkg>`, `cargo add`, `go get` and the like prompt the user. Run the `research` skill's package-vetting checklist and show the results before the command. Installing what the project already declares (`npm install`, `npm ci`, `pip install -r ...`, `uv sync`) doesn't ask.
 - **Human-only:** pushing to main, force-pushing, `git push --all`, deleting main, and deleting a repo or release. Open a PR, or ask the user.
 
 ## Publishing the plugin
@@ -41,7 +42,7 @@ Downstream, once:
 ```shell
 claude plugin marketplace add jlevdev/claude-bungus
 claude plugin install bg --scope project
-/bg:setup-matt-pocock-skills
+/bg:setup-project
 ```
 
 Later updates: `claude plugin update bg@claude-bungus`. A project's own `.claude/` copy of a skill, command or agent overrides the plugin's.
