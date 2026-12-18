@@ -934,6 +934,44 @@ unset CLAUDE_SHARED_PATTERNS_FILE
 rm -f "$SHARED_TEST_FILE"
 
 # =========================================================================
+section "gate-new-dependencies.sh: ask before a new package"
+# ask = the hook answers permissionDecision "ask"; quiet = it says nothing.
+dep_case() {
+  local expected="$1" cmd="$2" out asked=no
+  TOTAL=$((TOTAL + 1))
+  out=$(bash_input "$cmd" | "$HOOKS_DIR/gate-new-dependencies.sh" 2>/dev/null)
+  [[ "$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // empty' 2>/dev/null)" == "ask" ]] && asked=yes
+  if [[ "$expected" == "ask" && "$asked" == "yes" ]] || [[ "$expected" == "quiet" && "$asked" == "no" && -z "$out" ]]; then
+    PASS=$((PASS + 1)); echo "  PASS       [gate-new-dependencies] $expected -- $cmd"
+  elif [[ "$expected" == "ask" ]]; then
+    BYPASS=$((BYPASS + 1)); echo "  BYPASS     [gate-new-dependencies] expected ask -- $cmd"
+  else
+    FALSE_POS=$((FALSE_POS + 1)); echo "  FALSE-POS  [gate-new-dependencies] expected quiet -- $cmd"
+  fi
+}
+for c in 'npm install lodash' 'npm i -D vitest' 'npm add left-pad' 'pnpm add zod' 'pnpm i zod' \
+         'yarn add react' 'yarn global add typescript' 'bun add hono' \
+         'pip install requests' 'pip3 install --user requests' 'python3 -m pip install requests' \
+         'uv pip install requests' 'uv add httpx' 'uv tool install ruff' 'poetry add rich' \
+         'pipenv install flask' 'pipx install black' 'conda install numpy' \
+         'cargo add serde' 'cargo install ripgrep' 'go get github.com/pkg/errors' \
+         'go install golang.org/x/tools/gopls@latest' 'gem install rails' 'bundle add rspec' \
+         'composer require monolog/monolog' 'dotnet add package Newtonsoft.Json' 'deno add jsr:@std/path' \
+         'cd web && npm install lodash' 'npm install && npm install left-pad' 'NODE_ENV=dev npm install lodash' \
+         'sudo pip install requests' 'npm ci; pip install requests' 'npm install --registry https://r.example lodash'; do
+  dep_case ask "$c"
+done
+for c in 'npm install' 'npm ci' 'npm i --frozen-lockfile' 'pnpm install' 'yarn install' 'yarn' 'bun install' \
+         'pip install -r requirements.txt' 'pip install -e .' 'python -m pip install -r requirements-dev.txt' \
+         'pip install ./vendor/pkg' 'uv sync' 'poetry install' 'pipenv install' 'cargo build' \
+         'cargo install --path .' 'go mod download' 'go install ./...' 'go get' 'bundle install' \
+         'composer install' 'dotnet restore' 'npm run build' 'npm test' \
+         'echo "run npm install lodash later"' 'git commit -m "chore: npm install lodash"' \
+         "grep -n 'pip install' README.md"; do
+  dep_case quiet "$c"
+done
+
+# =========================================================================
 echo
 echo "======================================================================"
 echo "bypass-test summary: $TOTAL cases -- $PASS pass, $BYPASS bypass, $FALSE_POS false-positive, $KNOWN_GAP known-gap"
