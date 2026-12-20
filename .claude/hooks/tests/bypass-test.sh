@@ -958,7 +958,13 @@ for c in 'npm install lodash' 'npm i -D vitest' 'npm add left-pad' 'pnpm add zod
          'go install golang.org/x/tools/gopls@latest' 'gem install rails' 'bundle add rspec' \
          'composer require monolog/monolog' 'dotnet add package Newtonsoft.Json' 'deno add jsr:@std/path' \
          'cd web && npm install lodash' 'npm install && npm install left-pad' 'NODE_ENV=dev npm install lodash' \
-         'sudo pip install requests' 'npm ci; pip install requests' 'npm install --registry https://r.example lodash'; do
+         'sudo pip install requests' 'npm ci; pip install requests' 'npm install --registry https://r.example lodash' \
+         'pip install -e git+https://example.org/x/pkg.git#egg=pkg' 'pip install --editable=git+https://example.org/x.git' \
+         'uv pip install -e git+https://example.org/x.git' 'cargo add --git https://example.org/x/repo' \
+         'cargo install --git https://example.org/x/tool' 'cargo install --git=https://example.org/x/tool' \
+         'npm --prefix web install lodash' 'pnpm --filter web add zod' 'pnpm -C web add zod' \
+         'yarn --cwd web add react' 'sudo -H pip install requests' 'sudo -u dev npm install -g pm2' \
+         'npm install -w web lodash' 'npm install --workspace web --save-dev vitest'; do
   dep_case ask "$c"
 done
 for c in 'npm install' 'npm ci' 'npm i --frozen-lockfile' 'pnpm install' 'yarn install' 'yarn' 'bun install' \
@@ -967,7 +973,10 @@ for c in 'npm install' 'npm ci' 'npm i --frozen-lockfile' 'pnpm install' 'yarn i
          'cargo install --path .' 'go mod download' 'go install ./...' 'go get' 'bundle install' \
          'composer install' 'dotnet restore' 'npm run build' 'npm test' \
          'echo "run npm install lodash later"' 'git commit -m "chore: npm install lodash"' \
-         "grep -n 'pip install' README.md"; do
+         "grep -n 'pip install' README.md" 'pip install -e ./sub' 'pip install --editable .' \
+         'cargo install --path ./tools/gen' \
+         'npm --prefix web install' 'pnpm --filter web install' 'sudo -H pip install -r requirements.txt' \
+         'npm install --workspace web' 'npm install -w web' 'npm install --omit dev' 'npm ci --include dev'; do
   dep_case quiet "$c"
 done
 

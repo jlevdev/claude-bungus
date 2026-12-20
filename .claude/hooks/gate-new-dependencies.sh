@@ -21,14 +21,18 @@ COMMAND=$(printf '%s' "$INPUT" | jq -r '.tool_input.command // empty')
 printf '%s' "$COMMAND" | grep -qwE 'npm|pnpm|yarn|bun|pip|pip3|pipx|uv|poetry|pdm|pipenv|conda|mamba|micromamba|cargo|go|gem|bundle|dotnet|composer|deno' || exit 0
 
 # Prints the positional arguments in "$@", skipping flags and the values of
-# the flags named in $SKIP_VALUE_OF (space-separated).
+# the flags named in $SKIP_VALUE_OF (space-separated). The values of the flags
+# named in $CHECK_VALUE_OF (-e, --git: they name where code comes from) are
+# printed too, so a remote source asks and a local path stays quiet.
 _positionals() {
-  local skip_next=0 tok
+  local next="" tok
   for tok in "$@"; do
-    if [[ $skip_next -eq 1 ]]; then skip_next=0; continue; fi
+    if [[ "$next" == skip ]]; then next=""; continue; fi
+    if [[ "$next" == check ]]; then next=""; printf '%s\n' "$tok"; continue; fi
     case "$tok" in
-      -*=*) ;;
-      -*) [[ " $SKIP_VALUE_OF " == *" $tok "* ]] && skip_next=1 ;;
+      -*=*) [[ " $CHECK_VALUE_OF " == *" ${tok%%=*} "* ]] && printf '%s\n' "${tok#*=}" ;;
+      -*) if [[ " $CHECK_VALUE_OF " == *" $tok "* ]]; then next=check
+          elif [[ " $SKIP_VALUE_OF " == *" $tok "* ]]; then next=skip; fi ;;
       *) printf '%s\n' "$tok" ;;
     esac
   done
@@ -53,10 +57,17 @@ _ask() {
 
 while IFS= read -r segment; do
   read -ra t <<< "$segment"
-  # Drop leading VAR=value assignments and wrappers.
+  # Drop leading VAR=value assignments and wrappers, with the wrappers'
+  # own options (sudo -H, sudo -u <user>, env -i).
   while [[ ${#t[@]} -gt 0 ]]; do
     case "${t[0]}" in
-      *=*|sudo|env|command|time|exec|nohup) t=("${t[@]:1}") ;;
+      sudo|env|command|time|exec|nohup)
+        t=("${t[@]:1}")
+        while [[ "${t[0]:-}" == -* ]]; do
+          [[ " -u -g -h -p -C -U -r -t -D -R " == *" ${t[0]} "* ]] && t=("${t[@]:1}")
+          t=("${t[@]:1}")
+        done ;;
+      *=*) t=("${t[@]:1}") ;;
       *) break ;;
     esac
   done
@@ -68,12 +79,22 @@ while IFS= read -r segment; do
   elif [[ "$prog" == "uv" && "${t[1]}" == "pip" ]]; then
     prog=pip; t=("${t[@]:1}")
   fi
+  # Options before the subcommand (npm --prefix web install, pnpm --filter
+  # web add): drop them, with the values of the ones that take one.
+  if [[ "$prog" =~ ^(npm|pnpm|yarn|bun)$ ]]; then
+    opts=("${t[@]:1}")
+    while [[ "${opts[0]:-}" == -* ]]; do
+      [[ " --prefix -C --dir --filter -F --cwd --workspace -w --registry --cache --userconfig " == *" ${opts[0]} "* ]] && opts=("${opts[@]:1}")
+      opts=("${opts[@]:1}")
+    done
+    t=("${t[0]}" "${opts[@]}")
+  fi
   sub=${t[1]:-}; rest=("${t[@]:2}")
-  SKIP_VALUE_OF=""
+  SKIP_VALUE_OF=""; CHECK_VALUE_OF=""
   case "$prog" in
     npm)
       [[ "$sub" =~ ^(install|i|in|ins|inst|insta|instal|isnt|isnta|isntal|isntall|add)$ ]] || continue
-      SKIP_VALUE_OF="--prefix --registry --cache --userconfig"
+      SKIP_VALUE_OF="--prefix --registry --cache --userconfig --workspace -w --omit --include --tag"
       _names_package "${rest[@]}" && _ask "$segment" ;;
     pnpm|bun)
       [[ "$sub" =~ ^(add|a|install|i)$ ]] || continue
@@ -85,7 +106,8 @@ while IFS= read -r segment; do
       _names_package "${rest[@]}" && _ask "$segment" ;;
     pip|pip3)
       [[ "$sub" == "install" ]] || continue
-      SKIP_VALUE_OF="-r --requirement -c --constraint -e --editable -t --target --prefix --root -i --index-url --extra-index-url -f --find-links --python"
+      CHECK_VALUE_OF="-e --editable"
+      SKIP_VALUE_OF="-r --requirement -c --constraint -t --target --prefix --root -i --index-url --extra-index-url -f --find-links --python"
       _names_package "${rest[@]}" && _ask "$segment" ;;
     pipx|conda|mamba|micromamba|gem)
       [[ "$sub" == "install" ]] || continue
@@ -108,7 +130,8 @@ while IFS= read -r segment; do
       _names_package "${rest[@]}" && _ask "$segment" ;;
     cargo)
       [[ "$sub" =~ ^(add|install)$ ]] || continue
-      SKIP_VALUE_OF="--path -p --package --features -F --rename --target --root --git --branch --tag --rev"
+      CHECK_VALUE_OF="--git"
+      SKIP_VALUE_OF="--path -p --package --features -F --rename --target --root --branch --tag --rev"
       _names_package "${rest[@]}" && _ask "$segment" ;;
     go)
       [[ "$sub" =~ ^(get|install)$ ]] || continue
