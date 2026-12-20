@@ -42,6 +42,7 @@ _positionals() {
 _names_package() {
   local p
   while IFS= read -r p; do
+    p=${p#[\"\']}; p=${p%[\"\']}   # "./pkg" and './pkg' are local too
     [[ -z "$p" ]] && continue
     [[ "$p" == .* || "$p" == /* || "$p" == ~* ]] && continue
     return 0

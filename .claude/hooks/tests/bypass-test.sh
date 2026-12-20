@@ -964,7 +964,8 @@ for c in 'npm install lodash' 'npm i -D vitest' 'npm add left-pad' 'pnpm add zod
          'cargo install --git https://example.org/x/tool' 'cargo install --git=https://example.org/x/tool' \
          'npm --prefix web install lodash' 'pnpm --filter web add zod' 'pnpm -C web add zod' \
          'yarn --cwd web add react' 'sudo -H pip install requests' 'sudo -u dev npm install -g pm2' \
-         'npm install -w web lodash' 'npm install --workspace web --save-dev vitest'; do
+         'npm install -w web lodash' 'npm install --workspace web --save-dev vitest' \
+         'pip install "requests"' 'pip install -e "git+https://example.org/x.git"'; do
   dep_case ask "$c"
 done
 for c in 'npm install' 'npm ci' 'npm i --frozen-lockfile' 'pnpm install' 'yarn install' 'yarn' 'bun install' \
@@ -976,7 +977,8 @@ for c in 'npm install' 'npm ci' 'npm i --frozen-lockfile' 'pnpm install' 'yarn i
          "grep -n 'pip install' README.md" 'pip install -e ./sub' 'pip install --editable .' \
          'cargo install --path ./tools/gen' \
          'npm --prefix web install' 'pnpm --filter web install' 'sudo -H pip install -r requirements.txt' \
-         'npm install --workspace web' 'npm install -w web' 'npm install --omit dev' 'npm ci --include dev'; do
+         'npm install --workspace web' 'npm install -w web' 'npm install --omit dev' 'npm ci --include dev' \
+         'pip install -e "."' "pip install -e '.'" 'pip install "./vendor/pkg"' 'cargo install --path "."'; do
   dep_case quiet "$c"
 done
 
