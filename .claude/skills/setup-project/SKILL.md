@@ -1,8 +1,10 @@
 ---
-name: setup-matt-pocock-skills
-description: "Configure this repo for the engineering skills: set up its issue tracker, triage label vocabulary, and domain doc layout. Run once before first use of the other engineering skills."
+name: setup-project
+description: "Configure this repo for the engineering skills: set up its issue tracker, triage label vocabulary, domain doc layout, and code standards and checks. Run once before first use of the other engineering skills."
 disable-model-invocation: true
 ---
+
+<!-- Modified from Matt Pocock's setup-matt-pocock-skills skill (mattpocock/skills, MIT, commit de544d8): renamed to setup-project; adds Section D, code standards (standards.md). -->
 
 # Setup Matt Pocock's Skills
 
@@ -11,6 +13,7 @@ Scaffold the per-repo configuration that the engineering skills assume:
 - **Issue tracker**: where issues live (GitHub by default; local markdown is also supported out of the box)
 - **Triage labels**: the strings used for the five canonical triage roles
 - **Domain docs**: where `GLOSSARY.md` and ADRs live, and the consumer rules for reading them
+- **Code standards**: the format, lint, typecheck and test commands, the architecture boundaries, and `CODING_STANDARDS.md` for `code-review` (see [standards.md](./standards.md))
 
 This is a prompt-driven skill, not a deterministic script. Explore, present what you found, confirm with the user, then write.
 
@@ -28,6 +31,7 @@ Look at the current repo to understand its starting state. Read whatever exists;
 - `.scratch/`: a sign that a local-markdown issue tracker convention is already in use
 - Is the `triage` skill installed? (a `triage` skill folder alongside this one, or `triage` in your available skills.) This decides whether Section B runs at all.
 - [Bounded contexts](https://martinfowler.com/bliki/BoundedContext.html), in the DDD sense. Almost every repo has just one.
+- The stack, its checks and its shape, for Section D: read [standards.md](./standards.md) now and do its Explore list.
 
 ### 2. Present findings and ask
 
@@ -62,12 +66,15 @@ The defaults are the five canonical roles, each label string equal to its name: 
 
 Offer **multi-context** (a root `GLOSSARY-MAP.md` pointing to per-context `GLOSSARY.md` files) only when exploration found several bounded contexts. Then confirm which layout they want.
 
+**Section D: Code standards.** Ask the questions in [standards.md](./standards.md).
+
 ### 3. Confirm and edit
 
 Show the user a draft of:
 
 - The `## Agent skills` block to add to whichever of `CLAUDE.md` / `AGENTS.md` is being edited (see step 4 for selection rules)
 - The contents of `docs/agents/issue-tracker.md`, `docs/agents/domain.md`, and `docs/agents/triage-labels.md` (the last only when `triage` is installed)
+- `CODING_STANDARDS.md` and the `### Checks` sub-block (Section D)
 
 Let them edit before writing.
 
@@ -99,7 +106,20 @@ The block:
 ### Domain docs
 
 [one-line summary of layout: "single-context" or "multi-context"]. See `docs/agents/domain.md`.
+
+### Dependencies
+
+Before adding a package, run the `research` skill's package-vetting checklist and show the user the results; a hook asks them to confirm the install.
+
+### Checks
+
+- Format: `[command]`
+- Lint: `[command]`
+- Typecheck: `[command]`
+- Test: `[command]`; one file: `[command]`
 ```
+
+Omit a `### Checks` line for a check the project doesn't have. Write Section D's other files as [standards.md](./standards.md) describes, then do its Verify step.
 
 On GitLab, end the `### Issue tracker` summary with: "Write merge request (MR) descriptions with the `pr` skill."
 
@@ -119,4 +139,4 @@ For "other" issue trackers, write `docs/agents/issue-tracker.md` from scratch us
 
 ### 5. Done
 
-Tell the user the setup is complete. Mention they can edit `docs/agents/*.md` directly later; re-running this skill is only necessary if they want to switch issue trackers or restart from scratch.
+Tell the user the setup is complete, with Section D's verification results. Mention they can edit `docs/agents/*.md` directly later; re-running this skill is only necessary if they want to switch issue trackers or restart from scratch.

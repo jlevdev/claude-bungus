@@ -44,7 +44,11 @@ _blockers() {
   local -n hooks="$1"; local json="$2" h out code blocked=""
   for h in "${hooks[@]}"; do
     out=$(printf '%s' "$json" | CLAUDE_PROJECT_DIR="$WORK" "$HOOKS_DIR/$h" 2>&1); code=$?
-    [[ "$code" -ne 0 ]] && blocked+=" $h(exit $code: $(printf '%s' "$out" | head -c 160 | tr '\n' ' '))"
+    if [[ "$code" -ne 0 ]]; then
+      blocked+=" $h(exit $code: $(printf '%s' "$out" | head -c 160 | tr '\n' ' '))"
+    elif [[ "$out" == *'"permissionDecision":"ask"'* ]]; then
+      blocked+=" $h(asks the user)"   # a prompt interrupts the flow too
+    fi
   done
   printf '%s' "$blockers_prefix$blocked"
 }
@@ -292,6 +296,31 @@ section "pr-watch state file"
 mkdir -p "$WORK/.git/pr-watch" && printf '{}' > "$WORK/.git/pr-watch/pr-1.json"
 run "jq . $WORK/.git/pr-watch/pr-1.json"
 run 'jq . "$(git rev-parse --absolute-git-dir)/pr-watch/pr-1.json"'
+
+section "installing what the project already declares"
+# No prompt: these install from the manifest or lockfile. Hooks only, since
+# the package tools may not be on this machine.
+for c in 'npm install' 'npm ci' 'pnpm install' 'yarn install' 'pip install -r requirements.txt' \
+         'pip install -e .' 'uv sync' 'poetry install' 'cargo build' 'go mod download' 'bundle install' \
+         'npm run build && npm test'; do
+  check "$c"
+done
+
+section "new dependencies: the user is asked"
+# Asking is the policy: the agent shows the package-vetting results first.
+asks() {
+  local cmd="$1" json blocked
+  TOTAL=$((TOTAL + 1))
+  json=$(jq -nc --arg c "$cmd" --arg cwd "$WORK" '{tool_name:"Bash", cwd:$cwd, tool_input:{command:$c}}')
+  blocked=$(_blockers BASH_HOOKS "$json")
+  if [[ "$blocked" != *"(asks the user)"* ]]; then
+    POLICY=$((POLICY + 1)); fail "  POLICY      no longer asks; update CLAUDE.md if that's intended -- $cmd"; return
+  fi
+  _pass "$cmd (asks the user)"
+}
+asks 'npm install lodash'
+asks 'pip install requests'
+asks 'cargo add serde'
 
 section "known friction: blocked, with the documented workaround"
 # Pattern hooks read command text, not shell meaning. Each pair is the
